@@ -1,5 +1,7 @@
 import { updateIntegrationStatus } from './integration-service';
-import { XMLParser } from 'fast-xml-parser';
+import { randomUUID } from 'node:crypto';
+import { insertGoogleFeedRows } from './google-feed-stage';
+import { XMLParser, XMLValidator } from 'fast-xml-parser';
 
 interface SyncResult {
   success: boolean;
@@ -15,7 +17,17 @@ interface SupabaseError {
   [key: string]: unknown;
 }
 
+// 57014 alone also covers manual cancellation. Never assume a gateway timeout
+// rolled back a transaction, especially one that removes absent products.
+function statementTimedOut(error: SupabaseError): boolean {
+  return error.code === '57014' && /statement timeout/i.test(error.message);
+}
 
+interface FeedProgress {
+  processed: number;
+  limit: number;
+  lastLogWrite: number;
+}
 
 interface DatabaseResponse<T = unknown> {
   data: T | null;
@@ -32,6 +44,7 @@ interface SupabaseQueryBuilder {
   update: (data: Record<string, unknown>) => SupabaseQueryBuilder;
   delete: () => SupabaseQueryBuilder;
   eq: (column: string, value: unknown) => SupabaseQueryBuilder;
+  in: (column: string, values: readonly unknown[]) => SupabaseQueryBuilder;
   gte: (column: string, value: unknown) => SupabaseQueryBuilder;
   lt: (column: string, value: unknown) => SupabaseQueryBuilder;
   limit: (count: number) => SupabaseQueryBuilder;
@@ -41,7 +54,7 @@ interface SupabaseQueryBuilder {
   catch: (callback: (error: unknown) => void) => Promise<void>;
 }
 
-interface SupabaseClient {
+export interface SupabaseClient {
   from: (table: string) => SupabaseQueryBuilder;
   rpc: (fn: string, params?: Record<string, unknown>) => Promise<DatabaseResponse>;
 }
@@ -81,6 +94,7 @@ export class IntegrationSyncService {
   private logs: Record<string, unknown>[] = [];
   private heartbeatInterval: NodeJS.Timeout | null = null;
   private seenProductKeys = new Set<string>();
+  private feed: FeedProgress | null = null;
   // Postgres-side timestamp captured at sync start; used to attribute created/updated rows
   // to this run without being affected by client/server clock drift.
   private runStartedAt: string | null = null;
@@ -219,6 +233,10 @@ export class IntegrationSyncService {
     console.log(`[${level.toUpperCase()}] [${phase}] ${message}`, data || '');
     this.logs.push(logEntry);
 
+    // Persist Google Feed snapshots with progress, instead of racing multiple
+    // full-log writes per batch. The last success message follows the status.
+    if (this.feed && phase !== 'SYNC_COMPLETE') return;
+
     // Update the run log in the database
     this.supabase
       .from('integration_runs')
@@ -247,7 +265,7 @@ export class IntegrationSyncService {
     const updateData: Record<string, unknown> = { status };
 
     if (status === 'processing') {
-      updateData.started_at = new Date().toISOString();
+      if (!this.feed || !stats) updateData.started_at = new Date().toISOString();
       // Initialize last_progress_update when starting processing
       updateData.last_progress_update = new Date().toISOString();
     } else if (status === 'completed' || status === 'failed') {
@@ -270,6 +288,11 @@ export class IntegrationSyncService {
 
     if (errorMessage) {
       updateData.error_message = errorMessage;
+    }
+
+    if (this.feed && (status !== 'processing' || Date.now() - this.feed.lastLogWrite >= 30000)) {
+      updateData.log_details = this.logs.slice();
+      this.feed.lastLogWrite = Date.now();
     }
 
     // Retry logic for database updates
@@ -451,12 +474,11 @@ export class IntegrationSyncService {
   /**
    * Execute the sync process for a Google Feed XML integration
    */
-  private async syncGoogleFeed(integration: Integration): Promise<SyncResult> {
-    let productsProcessed = 0;
+  private async syncGoogleFeed(integration: Integration, feed: FeedProgress): Promise<SyncResult> {
     let productsUpdated = 0;
     let productsCreated = 0;
 
-    this.log('info', 'FEED_FETCH', `Fetching Google Feed XML from: ${integration.api_url}`);
+    this.log('info', 'FEED_FETCH', 'Fetching Google Feed XML');
 
     try {
       // Fetch the XML feed
@@ -472,6 +494,13 @@ export class IntegrationSyncService {
 
       const xmlContent = await response.text();
       this.log('info', 'FEED_PARSE', 'Parsing XML feed content');
+
+      // The parser can return items from a truncated response. Never let a
+      // partial document reach the final cleanup of absent products.
+      const validation = XMLValidator.validate(xmlContent);
+      if (validation !== true) {
+        throw new Error(`Invalid Google Feed XML (${validation.err.code}, line ${validation.err.line})`);
+      }
 
       // Parse XML with fast-xml-parser
       const parser = new XMLParser({
@@ -509,7 +538,7 @@ export class IntegrationSyncService {
         throw new Error('No product items found in XML feed');
       }
 
-      // Process items in batches (reduced from 500 to prevent database timeouts)
+      // Keep input offsets and progress stable even when database calls split.
       const batchSize = 100;
       const totalBatches = Math.ceil(items.length / batchSize);
 
@@ -519,19 +548,27 @@ export class IntegrationSyncService {
 
         this.log('info', 'BATCH_PROCESSING', `Processing batch ${batchNumber}/${totalBatches} (${batch.length} items)`);
 
-        const stagedCount = await this.processGoogleFeedBatch(batch, batchNumber, totalBatches);
-
-        productsProcessed += stagedCount;
-
-        // Update progress
-        await this.updateRunStatus('processing', { productsProcessed });
+        await this.processGoogleFeedBatch(batch, batchNumber, totalBatches, feed);
+        await this.updateRunStatus('processing', { productsProcessed: feed.processed });
       }
 
-      // Wait for all staging to complete, then run conflict detection
-      this.log('info', 'STAGING_COMPLETE', 'All products staged, waiting before conflict detection');
-
-      // Wait a moment to ensure all database operations are complete
-      await new Promise(resolve => setTimeout(resolve, 2000));
+      // BEFORE INSERT triggers finish within each transaction. Verify even
+      // ambiguous retries against the database before any destructive cleanup.
+      const productsProcessed = feed.processed;
+      if (!productsProcessed) throw new Error('No products staged');
+      const staged = () => this.supabase.from('temp_integrations_scraped_data')
+        .select('id', { count: 'exact', head: true }).eq('integration_run_id', this.runId);
+      const total = await staged();
+      if (total.error || total.count !== productsProcessed) {
+        throw new Error(`Staging verification failed: ${total.error?.message ?? `expected ${productsProcessed} rows, found ${total.count}`}`);
+      }
+      const processed = await staged().eq('status', 'processed');
+      // A few rejected identifiers are normal. A large drop risks clearing
+      // active products' prices when the cleanup matches only processed rows.
+      if (processed.error || !processed.count || processed.count < productsProcessed * 0.95) {
+        throw new Error(`Staging verification failed: ${processed.error?.message ?? `${processed.count}/${productsProcessed} rows processed`}`);
+      }
+      this.log('info', 'STAGING_COMPLETE', `Verified ${productsProcessed} rows staged, ${processed.count} processed`);
 
       // Compute created/updated counts from the products table using the run window.
       // See the equivalent comment in syncPrestashop for the bug this replaces.
@@ -549,7 +586,8 @@ export class IntegrationSyncService {
       };
 
     } catch (error) {
-      const errorMessage = error instanceof Error ? error.message : 'Unknown error';
+      const message = error instanceof Error ? error.message : 'Unknown error';
+      const errorMessage = integration.api_url ? message.split(integration.api_url).join('[feed URL]') : message;
       this.log('error', 'GOOGLE_FEED_ERROR', `Google Feed sync failed: ${errorMessage}`);
       throw new Error(`Failed to sync Google Feed: ${errorMessage}`);
     }
@@ -558,7 +596,7 @@ export class IntegrationSyncService {
   /**
    * Process a batch of Google Feed XML items
    */
-  private async processGoogleFeedBatch(batch: Record<string, unknown>[], batchNumber: number, totalBatches: number): Promise<number> {
+  private async processGoogleFeedBatch(batch: Record<string, unknown>[], batchNumber: number, totalBatches: number, feed: FeedProgress): Promise<void> {
     const stagedProducts = [];
     const enrichmentConcurrency = 10;
 
@@ -573,6 +611,7 @@ export class IntegrationSyncService {
         }
 
         return {
+          id: randomUUID(),
           integration_run_id: this.runId,
           integration_id: this.integrationId,
           user_id: this.userId,
@@ -603,14 +642,44 @@ export class IntegrationSyncService {
 
     if (uniqueStagedProducts.length === 0) {
       this.log('warn', 'BATCH_EMPTY', `Batch ${batchNumber} contained no valid products`);
-      return 0;
+      return;
     }
 
-    // Stage via SECURITY DEFINER RPC (60s statement_timeout) with retry/backoff
-    await this.stageBatchWithRetry(uniqueStagedProducts, batchNumber, totalBatches);
+    // Only advance after acknowledgement. Reuse the same row IDs across
+    // retries and splits so lost responses never reprocess committed rows.
+    const started = Date.now();
+    // Keep retry boundaries intact. A replay of a possibly committed slice
+    // must not include fresh rows from the next slice.
+    const pending = [uniqueStagedProducts];
+    while (pending.length) {
+      const remaining = pending.pop()!;
+      const rows = remaining.slice(0, feed.limit);
+      if (remaining.length > rows.length) pending.push(remaining.slice(rows.length));
+      const callStarted = Date.now();
+      const success = await this.stageBatchWithRetry(rows, batchNumber, totalBatches, true);
+      const elapsed = Date.now() - callStarted;
+      if (success) {
+        feed.processed += rows.length;
+      } else {
+        pending.push(rows);
+      }
 
-    this.log('info', 'BATCH_STAGED', `Staged batch ${batchNumber}/${totalBatches} (${uniqueStagedProducts.length} products)`);
-    return uniqueStagedProducts.length;
+      // Leave headroom under the observed 8s statement limit. Only shrink on
+      // full slow slices, not a short tail. A confirmed rollback splits now.
+      if (!success || (elapsed >= 4500 && rows.length === feed.limit && feed.limit > 10)) {
+        feed.limit = Math.ceil(rows.length / 2);
+        this.log('warn', 'STAGING_RESIZE',
+          `Batch ${batchNumber}/${totalBatches}: ${rows.length} rows ${success ? 'took' : 'timed out after'} ${elapsed}ms, limiting subsequent calls to ${feed.limit} rows`);
+      }
+    }
+
+    const duration = Date.now() - started;
+    this.log('info', 'BATCH_STAGED', `Staged batch ${batchNumber}/${totalBatches} (${uniqueStagedProducts.length} products in ${duration}ms)`);
+    // Recover from a transient lock on a tiny slice, rather than issuing
+    // thousands of one-row writes for the rest of a healthy feed.
+    if (feed.limit < 10 && uniqueStagedProducts.length >= 50 && duration < 4500) {
+      feed.limit = 10;
+    }
   }
 
   /**
@@ -797,36 +866,39 @@ export class IntegrationSyncService {
   }
 
   /**
-   * Stage a batch of products via the stage_integration_batch RPC with retry/backoff.
+   * Stage a batch of products with retry/backoff.
    *
-   * Uses a SECURITY DEFINER RPC that sets a local 60s statement_timeout, bypassing
-   * the 8s authenticator default. Retries up to 3 times with exponential backoff
-   * (1s, 2s, 4s) on transient errors (502 Bad Gateway, statement timeouts, network).
-   * Throws on permanent failure so the caller's existing error handling fires.
+   * Return false only for a confirmed rollback that the feed caller can split.
+   * Unknown outcomes retry the identical payload with the same identifiers.
    */
   private async stageBatchWithRetry(
     rows: Record<string, unknown>[],
     batchNumber: number,
-    totalBatches: number | string
-  ): Promise<void> {
+    totalBatches: number | string,
+    googleFeed = false
+  ): Promise<boolean> {
     const maxAttempts = 3;
     const baseDelayMs = 1000;
 
     let lastErrorMessage = 'Unknown error';
 
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-      const { error } = await this.supabase.rpc('stage_integration_batch', {
-        p_run_id: this.runId,
-        p_rows: rows,
-      });
+      const { error } = googleFeed
+        ? await insertGoogleFeedRows(this.supabase, this.runId, rows)
+        : await this.supabase.rpc('stage_integration_batch', {
+          p_run_id: this.runId,
+          p_rows: rows,
+        });
 
       if (!error) {
         if (attempt > 1) {
           this.log('info', 'STAGING_RETRY_OK',
             `Batch ${batchNumber}/${totalBatches} succeeded on attempt ${attempt}`);
         }
-        return;
+        return true;
       }
+
+      if (googleFeed && rows.length > 1 && statementTimedOut(error)) return false;
 
       const errObj = error as unknown as Record<string, unknown>;
       const msg = typeof errObj?.message === 'string' ? errObj.message : 'Unknown error';
@@ -835,7 +907,7 @@ export class IntegrationSyncService {
 
       const retriable =
         /timeout|502|503|504|bad gateway|gateway timeout|ECONNRESET|ETIMEDOUT|fetch failed|network/i.test(msg) ||
-        code === '57014' /* query_canceled / statement_timeout */ ||
+        (!googleFeed && code === '57014') /* query_canceled / statement_timeout */ ||
         code === '08006' /* connection_failure */ ||
         code === '08003' /* connection_does_not_exist */;
 
@@ -859,8 +931,10 @@ export class IntegrationSyncService {
    * Execute the sync process based on the integration platform
    */
   async executeSync(): Promise<SyncResult> {
+    let preserveStagedRows = false;
     try {
       this.seenProductKeys.clear();
+      this.feed = null;
 
       // Start heartbeat to prevent stall detection
       this.startHeartbeat();
@@ -909,7 +983,9 @@ export class IntegrationSyncService {
           break;
 
         case 'google-feed':
-          result = await this.syncGoogleFeed(typedIntegration);
+          this.feed = { processed: 0, limit: 100, lastLogWrite: 0 };
+          result = await this.syncGoogleFeed(typedIntegration, this.feed);
+          preserveStagedRows = true;
           break;
 
         default:
@@ -922,19 +998,42 @@ export class IntegrationSyncService {
       // Run cleanup to remove our_* fields from products no longer in integration
       this.log('info', 'CLEANUP_START', 'Running cleanup for removed products');
       try {
-        const { data: cleanupResult, error: cleanupError } = await this.supabase
-          .rpc('cleanup_removed_integration_products', { p_integration_run_id: this.runId });
+        const cleanup = () => this.feed
+          ? this.supabase.rpc('finalize_google_feed', {
+            p_integration_run_id: this.runId, p_expected_rows: this.feed.processed,
+          })
+          : this.supabase.rpc('cleanup_removed_integration_products', { p_integration_run_id: this.runId });
+        let response = await cleanup();
+        // A committed cleanup deletes its inputs. Repeating it on a lost
+        // response could clear the entire catalog. Retry only a known rollback.
+        if (this.feed && response.error && statementTimedOut(response.error)) {
+          this.log('warn', 'CLEANUP_RETRY', 'Cleanup statement timed out and rolled back. Retrying once');
+          await new Promise(resolve => setTimeout(resolve, 2000));
+          response = await cleanup();
+        }
+        const { data: cleanupResult, error: cleanupError } = response;
 
         if (cleanupError) {
+          if (this.feed) throw new Error(cleanupError.message);
           this.log('error', 'CLEANUP_ERROR', `Cleanup failed: ${cleanupError.message}`);
           // Don't fail the entire sync if cleanup fails
         } else if (cleanupResult && Array.isArray(cleanupResult) && cleanupResult.length > 0) {
           const cleaned = (cleanupResult[0] as { cleaned_count?: number }).cleaned_count || 0;
           const deleted = (cleanupResult[0] as { deleted_temp_records?: number }).deleted_temp_records || 0;
+          if (this.feed && deleted !== this.feed.processed) {
+            throw new Error(`Expected cleanup of ${this.feed.processed} rows, got ${deleted}`);
+          }
           this.log('info', 'CLEANUP_COMPLETE',
             `Cleanup complete: ${cleaned} products cleared, ${deleted} temp records deleted`);
+        } else if (this.feed) {
+          throw new Error('Missing cleanup acknowledgement');
         }
       } catch (error) {
+        if (this.feed) {
+          const message = `Google Feed cleanup failed: ${error instanceof Error ? error.message : 'Unknown error'}`;
+          this.log('error', 'CLEANUP_ERROR', message);
+          throw new Error(message);
+        }
         this.log('error', 'CLEANUP_EXCEPTION',
           `Cleanup exception: ${error instanceof Error ? error.message : 'Unknown error'}`);
         // Don't fail the entire sync if cleanup fails
@@ -963,29 +1062,29 @@ export class IntegrationSyncService {
       const errorMessage = error instanceof Error ? error.message : 'Unknown error during sync';
       this.log('error', 'SYNC_ERROR', `Sync failed: ${errorMessage}`);
 
-      // Best-effort cleanup of staged rows for this run. On the success path the
-      // cleanup_removed_integration_products RPC already deletes them; on failure
-      // (timeouts, 502, partial batches) we have to do it here to avoid orphaned
-      // rows piling up in temp_integrations_scraped_data between retries.
-      try {
-        const { error: cleanupError } = await this.supabase
-          .from('temp_integrations_scraped_data')
-          .delete()
-          .eq('integration_run_id', this.runId);
-        if (cleanupError) {
-          this.log('warn', 'CLEANUP_AFTER_ERROR_FAILED',
-            `Could not delete staged rows after failure: ${cleanupError.message}`);
-        } else {
-          this.log('info', 'CLEANUP_AFTER_ERROR',
-            'Deleted staged rows for failed run');
+      if (preserveStagedRows) {
+        this.log('warn', 'STAGING_RETAINED', 'Leaving any remaining staged rows for diagnosis');
+      } else {
+        // Remove a partial run without touching published product data.
+        try {
+          const { error: cleanupError } = await this.supabase
+            .from('temp_integrations_scraped_data')
+            .delete()
+            .eq('integration_run_id', this.runId);
+          if (cleanupError) {
+            this.log('warn', 'CLEANUP_AFTER_ERROR_FAILED',
+              `Could not delete staged rows after failure: ${cleanupError.message}`);
+          } else {
+            this.log('info', 'CLEANUP_AFTER_ERROR', 'Deleted staged rows for failed run');
+          }
+        } catch (cleanupException) {
+          this.log('warn', 'CLEANUP_AFTER_ERROR_EXCEPTION',
+            `Cleanup exception: ${cleanupException instanceof Error ? cleanupException.message : 'Unknown error'}`);
         }
-      } catch (cleanupException) {
-        this.log('warn', 'CLEANUP_AFTER_ERROR_EXCEPTION',
-          `Cleanup exception: ${cleanupException instanceof Error ? cleanupException.message : 'Unknown error'}`);
       }
 
       // Update run status to failed
-      await this.updateRunStatus('failed', {}, errorMessage);
+      await this.updateRunStatus('failed', { productsProcessed: this.feed?.processed }, errorMessage);
 
       // Update integration status - keep it active so it can be rescheduled
       await updateIntegrationStatus(
@@ -998,7 +1097,7 @@ export class IntegrationSyncService {
 
       return {
         success: false,
-        productsProcessed: 0,
+        productsProcessed: this.feed?.processed ?? 0,
         productsUpdated: 0,
         productsCreated: 0,
         errorMessage,

@@ -1,0 +1,94 @@
+// From ts-util-worker: npm run build && node --test tests/operational-report.test.cjs
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const { OperationalReportService } = require('../dist/operational-report-service');
+
+const conflict = 'conflicting_ean_for_sku_brand';
+const ago = hours => new Date(Date.now() - hours * 3600000).toISOString();
+
+function fixture({ url = 'https://elstore.se/sv', runs = [{ product_count: 9348 }], ean = 89, other = 6 } = {}) {
+  const rows = (n, reason, sample_name, hours) => Array.from({ length: n }, () => ({
+    scraper_id: 's', reason, sample_name, rejected_at: ago(hours),
+  }));
+  const tables = {
+    scrapers: [{ id: 's', user_id: 'u', name: 'Elstore TypeScript Scraper 1', url, last_run: ago(1), is_active: true }],
+    scraper_runs: runs.map(run => ({ user_id: 'u', scraper_id: 's', created_at: ago(2), status: 'completed', ...run })),
+    scraper_run_rejections: [
+      ...rows(ean, conflict, 'Maja', 1),
+      ...rows(other, 'missing_brand', 'Gift card', 1.5),
+      ...rows(250, conflict, 'Outside the window', 25),
+    ],
+    integrations: [],
+    integration_runs: [],
+  };
+  return new OperationalReportService({
+    from(table) {
+      let data = [...tables[table]];
+      let exact = false;
+      let limit = Infinity;
+      return {
+        select(_, options) { exact = options?.count === 'exact'; return this; },
+        eq(k, v) { data = data.filter(row => row[k] === v); return this; },
+        neq(k, v) { data = data.filter(row => row[k] !== v); return this; },
+        gte(k, v) { data = data.filter(row => row[k] >= v); return this; },
+        order(k, { ascending }) { data.sort((a, b) => a[k].localeCompare(b[k]) * (ascending ? 1 : -1)); return this; },
+        limit(n) { limit = n; return this; },
+        then(resolve) { resolve({ count: exact ? data.length : null, data: data.slice(0, limit), error: null }); },
+      };
+    },
+  });
+}
+
+async function issues(options) {
+  return (await fixture(options).buildSummary('u')).issues;
+}
+
+test('ordinary Elstore rejections alone do not trigger either email warning mode', async () => {
+  const service = fixture();
+  const summary = await service.buildSummary('u');
+  assert.deepEqual(summary.issues, []);
+  assert.doesNotMatch(service.renderReport(summary, 'daily'), /Warnings|Maja|rejected/);
+  service.deliver = () => assert.fail('unexpected issues-only delivery');
+  await service.processUser({ user_id: 'u', operational_report_email: 'a@example.test', operational_report_mode: 'issues_only' });
+});
+
+test('the 39-row incident still reports the failed run and a stuck job', async () => {
+  const result = await issues({ ean: 33, runs: [
+    { status: 'failed', product_count: 2209, error_message: 'Empty JSON' },
+    { status: 'running', created_at: ago(3), product_count: 0 },
+  ] });
+  assert.deepEqual(result.map(i => i.category), ['Scraper failed', 'Scraper job stuck']);
+});
+
+test('other reasons keep their own threshold and sample even when the last rejection was an EAN conflict', async () => {
+  assert.deepEqual(await issues({ other: 24 }), []);
+  const result = await issues({ other: 25 });
+  assert.equal(result.length, 1);
+  assert.match(result[0].detail, /^25 .*missing_brand.*Gift card/);
+  assert.doesNotMatch(result[0].detail, /Maja/);
+});
+
+test('Elstore conflict warning requires 25 rows and over 2% across the scraper runs in the window', async () => {
+  const runs = [{ product_count: 600 }, { product_count: 650 }, { product_count: 8000, scraper_id: 'different' },
+    { product_count: 8000, created_at: ago(25) }];
+  assert.deepEqual(await issues({ runs, ean: 25 }), []);
+  assert.deepEqual(await issues({ runs: [{ product_count: 300 }], ean: 24 }), []);
+  const result = await issues({ url: 'www.elstore.se', runs, ean: 26, other: 25 });
+  assert.equal(result.length, 2);
+  assert.match(result[0].detail, /^25 .*missing_brand.*Gift card/);
+  assert.match(result[1].detail, /^26 .*conflicting_ean_for_sku_brand.*Maja/);
+});
+
+test('unknown or zero product counts cannot disable the count alarm', async () => {
+  for (const runs of [[], [{}], [{ product_count: 0 }], [{ product_count: null }]]) {
+    const result = await issues({ runs, ean: 25, other: 0 });
+    assert.match(result[0].detail, /^25 .*Maja/);
+  }
+});
+
+test('a different hostname keeps the original combined count even if the scraper is named Elstore', async () => {
+  for (const url of ['https://shop.example/', 'https://elstore.se.example/', 'not a URL']) {
+    const result = await issues({ url, ean: 19, other: 6 });
+    assert.match(result[0].detail, /^25 .*Maja/);
+  }
+});

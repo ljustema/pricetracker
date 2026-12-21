@@ -20,6 +20,17 @@ const OVERDUE_MS = 30 * 60 * 60 * 1000;
 const STUCK_MS = 2 * 60 * 60 * 1000;
 const DAILY_REPORT_UTC_HOUR = 6;
 const REJECTION_WARNING_THRESHOLD = 25;
+const EAN_CONFLICT = 'conflicting_ean_for_sku_brand';
+const ELSTORE_EAN_WARNING_RATE = 0.02;
+
+function isElstore(url: string): boolean {
+  try {
+    const { hostname } = new URL(url.includes('://') ? url : `https://${url}`);
+    return hostname === 'elstore.se' || hostname === 'www.elstore.se';
+  } catch {
+    return false;
+  }
+}
 
 export class OperationalReportService {
   private isRunning = false;
@@ -61,11 +72,24 @@ export class OperationalReportService {
     }
   }
 
+  // Use one query for count and sample so they always describe the same rows.
+  private async rejections(scraperId: string, since: string, group: 'all' | 'ean' | 'other') {
+    let query = this.supabase.from('scraper_run_rejections')
+      .select('reason, sample_name', { count: 'exact' })
+      .eq('scraper_id', scraperId)
+      .gte('rejected_at', since);
+    if (group === 'ean') query = query.eq('reason', EAN_CONFLICT);
+    if (group === 'other') query = query.neq('reason', EAN_CONFLICT);
+    const { count, data, error } = await query.order('rejected_at', { ascending: false }).limit(1);
+    if (error) throw new Error(error.message);
+    return { count: count ?? 0, sample: data?.[0] };
+  }
+
   private async buildSummary(userId: string) {
     const since = new Date(Date.now() - DAY_MS).toISOString();
     const [scrapersResult, scraperRunsResult, integrationsResult, integrationRunsResult] = await Promise.all([
-      this.supabase.from('scrapers').select('id, name, last_run').eq('user_id', userId).eq('is_active', true),
-      this.supabase.from('scraper_runs').select('scraper_id, status, error_message, created_at').eq('user_id', userId).gte('created_at', since),
+      this.supabase.from('scrapers').select('id, name, url, last_run').eq('user_id', userId).eq('is_active', true),
+      this.supabase.from('scraper_runs').select('scraper_id, status, product_count, error_message, created_at').eq('user_id', userId).gte('created_at', since),
       this.supabase.from('integrations').select('id, name, last_sync_at').eq('user_id', userId).eq('is_active', true),
       this.supabase.from('integration_runs').select('integration_id, status, error_message, created_at').eq('user_id', userId).gte('created_at', since),
     ]);
@@ -79,27 +103,22 @@ export class OperationalReportService {
     const integrationRuns = integrationRunsResult.data || [];
     const issues: Issue[] = [];
     const now = Date.now();
-    const scraperRejectionSummaries = await Promise.all(scrapers.map(async (scraper: { id: string; name: string }) => {
-      const countResult = await this.supabase
-        .from('scraper_run_rejections')
-        .select('id', { count: 'exact', head: true })
-        .eq('scraper_id', scraper.id)
-        .gte('rejected_at', since);
-      if (countResult.error) throw new Error(countResult.error.message);
+    const scraperRejectionSummaries = await Promise.all(scrapers.map(async (scraper: { id: string; name: string; url: string }) => {
+      if (!isElstore(scraper.url)) return [{ scraper, ...await this.rejections(scraper.id, since, 'all') }];
 
-      const count = countResult.count || 0;
-      if (count < REJECTION_WARNING_THRESHOLD) return { scraper, count, sample: null };
-
-      const sampleResult = await this.supabase
-        .from('scraper_run_rejections')
-        .select('reason, sample_name, sample_url')
-        .eq('scraper_id', scraper.id)
-        .gte('rejected_at', since)
-        .order('rejected_at', { ascending: false })
-        .limit(1);
-      if (sampleResult.error) throw new Error(sampleResult.error.message);
-
-      return { scraper, count, sample: sampleResult.data?.[0] || null };
+      // Rejections have no run ID. Include retries and partial runs in the same 24h window.
+      // product_count already includes rejected rows. If unavailable, keep the count alarm.
+      let products = 0;
+      for (const run of scraperRuns) {
+        if (run.scraper_id === scraper.id) products += run.product_count ?? 0;
+      }
+      const [other, conflicts] = await Promise.all([
+        this.rejections(scraper.id, since, 'other'),
+        this.rejections(scraper.id, since, 'ean'),
+      ]);
+      const groups = [{ scraper, ...other }];
+      if (conflicts.count > products * ELSTORE_EAN_WARNING_RATE) groups.push({ scraper, ...conflicts });
+      return groups;
     }));
 
     for (const item of scrapers) {
@@ -114,10 +133,10 @@ export class OperationalReportService {
         issues.push({ category: 'Scraper job stuck', name, detail: `Status: ${run.status}` });
       }
     }
-    for (const rejectionSummary of scraperRejectionSummaries) {
+    for (const rejectionSummary of scraperRejectionSummaries.flat()) {
       if (rejectionSummary.count >= REJECTION_WARNING_THRESHOLD) {
         const sample = rejectionSummary.sample;
-        const reason = sample?.reason ? ` Reason: ${sample.reason}.` : '';
+        const reason = sample?.reason ? ` Sample reason: ${sample.reason}.` : '';
         const sampleName = sample?.sample_name ? ` Sample: ${sample.sample_name}.` : '';
         issues.push({
           category: 'Scraper rows rejected',

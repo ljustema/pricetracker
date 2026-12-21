@@ -5,7 +5,7 @@
  * 1. Crawlee for fast parallel URL discovery and product_id/variant_id extraction
  * 2. Elstore's API for exact product data and stock information
  *
- * Performance optimized for 10+ products per second.
+ * API requests share a rate limit and a bounded recovery budget.
  */
 
 import { CheerioCrawler, RequestQueue, Configuration } from 'crawlee';
@@ -27,13 +27,18 @@ const CONFIG = {
   },
 
   PERFORMANCE: {
-    MAX_CONCURRENCY: 4, // Conservative parallel HTML requests
-    BATCH_SIZE: 50, // Keep batch size
-    REQUEST_TIMEOUT: 30, // Longer timeout for stability
+    MAX_CONCURRENCY: 3,
+    BATCH_SIZE: 50,
+    REQUEST_TIMEOUT: 30,
     MAX_RETRIES: 3,
-    REQUEST_DELAY: 400, // Reduced delay for faster processing
-    MAX_REQUESTS_PER_MINUTE: 400, // Avoid throttling during full catalog runs
-    API_BATCH_CONCURRENCY: 5, // Conservative API concurrency to avoid Elstore 403 rate limiting
+    MAX_REQUESTS_PER_MINUTE: 350,
+    API_BATCH_CONCURRENCY: 2,
+    API_MIN_INTERVAL_MS: 250,
+    API_RECOVERY_INTERVAL_MS: 1500,
+    API_RETRY_DELAY_MS: 20000,
+    API_MAX_RETRY_DELAY_MS: 180000,
+    API_MAX_FAILURES: 18,
+    API_MAX_DEFERRED: 6,
   },
 
   SITEMAP: {
@@ -144,7 +149,7 @@ function logError(message: string, error?: unknown): void {
 function getMetadata(): ScriptMetadata {
   return {
     name: `${CONFIG.SITE.NAME} Product Scraper (Crawlee + API)`,
-    version: "2.0.0",
+    version: "2.1.0",
     description: `High-performance hybrid scraper for ${CONFIG.SITE.NAME} using Crawlee + API`,
     target_url: CONFIG.SITE.BASE_URL,
     required_libraries: ["crawlee", "fast-xml-parser", "node-fetch", "yargs"],
@@ -188,7 +193,7 @@ async function fetchSitemapUrls(): Promise<string[]> {
       }
     });
 
-    if (!response.ok) {
+    if (!response.ok || response.status === 202) {
       throw new Error(`Failed to fetch sitemap: ${response.status}`);
     }
 
@@ -215,21 +220,17 @@ async function fetchSitemapUrls(): Promise<string[]> {
       const sitemapUrl = productSitemaps[i];
       logProgress(`Processing sitemap ${i + 1}/${productSitemaps.length}`, 1);
       
-      try {
-        const sitemapResponse = await fetch(sitemapUrl);
-        if (sitemapResponse.ok) {
-          const sitemapXml = await sitemapResponse.text();
-          const sitemapResult = parser.parse(sitemapXml);
-          const urls = sitemapResult.urlset?.url || [];
-          
-          for (const urlEntry of Array.isArray(urls) ? urls : [urls]) {
-            if (urlEntry.loc && urlEntry.loc.includes(CONFIG.SITEMAP.PRODUCT_FILTER)) {
-              allUrls.push(urlEntry.loc);
-            }
-          }
+      const sitemapResponse = await fetch(sitemapUrl);
+      if (!sitemapResponse.ok || sitemapResponse.status === 202) {
+        throw new Error(`Incomplete sitemap (HTTP ${sitemapResponse.status}) at ${sitemapUrl}`);
+      }
+      const sitemapResult = parser.parse(await sitemapResponse.text());
+      if (!sitemapResult.urlset) throw new Error(`Invalid product sitemap at ${sitemapUrl}`);
+      const urls = sitemapResult.urlset.url || [];
+      for (const urlEntry of Array.isArray(urls) ? urls : [urls]) {
+        if (urlEntry.loc && urlEntry.loc.includes(CONFIG.SITEMAP.PRODUCT_FILTER)) {
+          allUrls.push(urlEntry.loc);
         }
-      } catch (error) {
-        logError(`Error fetching sitemap ${sitemapUrl}`, error);
       }
     }
 
@@ -237,8 +238,7 @@ async function fetchSitemapUrls(): Promise<string[]> {
     return allUrls;
 
   } catch (error) {
-    logError('Error discovering product URLs from sitemap', error);
-    return [];
+    throw new Error(`Elstore sitemap discovery failed: ${error instanceof Error ? error.message : String(error)}`);
   }
 }
 
@@ -251,6 +251,7 @@ async function extractProductVariants(productUrls: string[], _context: ScriptCon
 
   const variants: ProductVariant[] = [];
   let failedRequestCount = 0;
+  let accessFailure = '';
   const requestQueue = await RequestQueue.open();
 
   // Add URLs to queue
@@ -272,16 +273,20 @@ async function extractProductVariants(productUrls: string[], _context: ScriptCon
     maxRequestRetries: CONFIG.PERFORMANCE.MAX_RETRIES,
     maxRequestsPerMinute: CONFIG.PERFORMANCE.MAX_REQUESTS_PER_MINUTE,
 
-    // Better headers to avoid bot detection
-    useSessionPool: true,
-    sessionPoolOptions: {
-      maxPoolSize: 5,
-      sessionOptions: {
-        maxUsageCount: 10,
-      },
-    },
-
-    // Add delays between requests
+    // A block must stop discovery, never trigger session rotation or retries.
+    useSessionPool: false,
+    retryOnBlocked: false,
+    postNavigationHooks: [async ({ request, response, crawler }) => {
+      if (!response) return;
+      const status = response.statusCode ?? 0;
+      if ([401, 403, 429].includes(status) || response.headers['cf-mitigated'] === 'challenge' ||
+          response.headers['x-amzn-waf-action']) {
+        accessFailure ||= `Elstore discovery blocked (HTTP ${status}) at ${request.url}`;
+        request.noRetry = true;
+        crawler.stop(accessFailure);
+        throw new Error(accessFailure);
+      }
+    }],
     minConcurrency: 1,
 
     // Custom headers for each request
@@ -304,7 +309,14 @@ async function extractProductVariants(productUrls: string[], _context: ScriptCon
       }
     ],
 
-    requestHandler: async ({ request, $ }) => {
+    requestHandler: async ({ request, $, crawler, response }) => {
+      if (response && isChallenge($('title').text())) {
+        accessFailure ||= `Elstore discovery challenge at ${request.url}`;
+        request.noRetry = true;
+        crawler.stop(accessFailure);
+        throw new Error(accessFailure);
+      }
+      if (response?.statusCode === 202) throw new Error(`Incomplete HTTP 202 page at ${request.url}`);
       try {
         // Extract product_id and variant_id from HTML attributes
         const productIdMatch = $('[product-id]').attr('product-id');
@@ -361,12 +373,13 @@ async function extractProductVariants(productUrls: string[], _context: ScriptCon
 
     failedRequestHandler: async ({ request, error }) => {
       failedRequestCount++;
-      logError(`Failed to extract IDs from ${request.url}`, error);
+      logError(accessFailure || `Failed to extract IDs from ${request.url}`, error);
     }
   });
 
   await crawler.run();
 
+  if (accessFailure) throw new Error(accessFailure);
   if (failedRequestCount > 0) {
     throw new Error(`Failed to extract IDs from ${failedRequestCount} product pages. Aborting run to prevent incomplete data.`);
   }
@@ -383,10 +396,89 @@ interface ApiSession {
   cookies: Map<string, string>;
   csrfToken: string;
   xsrfToken: string;
-  fetch: (url: string, init?: Record<string, unknown>) => Promise<{ ok: boolean; status: number; statusText: string; json: () => Promise<unknown>; text: () => Promise<string>; headers: { raw: () => Record<string, string[]> } }>;
+  fetch: (url: string, init?: Record<string, unknown>) => Promise<{ ok: boolean; status: number; statusText: string; json: () => Promise<unknown>; text: () => Promise<string>; headers: { raw: () => Record<string, string[]>; get: (name: string) => string | null } }>;
 }
 
-async function establishApiSession(): Promise<ApiSession | null> {
+function isChallenge(text: string): boolean {
+  return /just a moment|verify (?:that )?you are human|attention required|access denied|cf-chl-|challenge-platform|awswafcaptcha|checking your browser/i.test(text);
+}
+
+type ApiFailure = {
+  ok: false;
+  variant: ProductVariant;
+  message: string;
+  fatal: boolean;
+  rateLimited: boolean;
+  retryAfterMs: number;
+};
+type ApiAttempt = { ok: true; products: ScrapedProductData[] } | ApiFailure;
+
+// Return a classified result so an isolated failure cannot discard successful
+// siblings. Never log response bodies, session tokens or cookies.
+async function fetchApiProductOnce(variant: ProductVariant, session: ApiSession,
+  headers: Record<string, string>, attempt: number): Promise<ApiAttempt> {
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), CONFIG.PERFORMANCE.REQUEST_TIMEOUT * 1000);
+  let status = 0;
+  let retryAfterMs = 0;
+  let diagnostic = 'no HTTP response';
+  const failure = (reason: string, fatal = false): ApiFailure => ({
+    ok: false, variant, fatal, rateLimited: status === 429, retryAfterMs,
+    message: `Elstore product ${variant.product_id} (variant ${variant.variant_id}) ${variant.url}, attempt ${attempt}: ${reason}, ${diagnostic}`
+  });
+  try {
+    const response = await session.fetch(`${CONFIG.SITE.API_BASE}/product/state`, {
+      method: 'POST', headers, signal: controller.signal, redirect: 'manual',
+      body: JSON.stringify({ product_id: variant.product_id, variant_id: variant.variant_id })
+    });
+    status = response.status;
+    diagnostic = `HTTP ${status}`;
+    const retryAfter = response.headers.get('retry-after');
+    if (retryAfter) {
+      const ms = /^\d+$/.test(retryAfter) ? Number(retryAfter) * 1000 : Date.parse(retryAfter) - Date.now();
+      if (!Number.isNaN(ms)) retryAfterMs = Math.max(0, ms);
+    }
+    if (response.headers.get('cf-mitigated') === 'challenge' || response.headers.get('x-amzn-waf-action')) {
+      return failure('access challenge', true);
+    }
+    if (status !== 429 && !response.ok && status < 500) return failure('request refused', true);
+
+    const body = await response.text();
+    diagnostic += `, body length ${body.length}`;
+    if (isChallenge(body.slice(0, 4096)) && !body.trimStart().startsWith('{')) {
+      return failure('access challenge', true);
+    }
+    if (status === 429 || status >= 500) return failure('server unavailable');
+    if (status !== 200 || !body.trim()) return failure('incomplete response');
+    let data;
+    try {
+      data = JSON.parse(body);
+    } catch {
+      return failure('invalid JSON', /^\s*</.test(body));
+    }
+    if (!data?.product || typeof data.product !== 'object') return failure('missing product');
+    if ((data.product.id != null && String(data.product.id) !== variant.product_id) ||
+        (data.selected_variant?.id != null && String(data.selected_variant.id) !== variant.variant_id)) {
+      return failure('response identifiers differ from request', true);
+    }
+    let products: ScrapedProductData[];
+    try {
+      products = await processApiProductData(data, variant);
+    } catch {
+      return failure('invalid product variant data');
+    }
+    if (!products.length || products.some(p => !p.name || !Number.isFinite(p.competitor_price) || (p.competitor_price ?? 0) <= 0)) {
+      return failure('missing product data or invalid price');
+    }
+    return { ok: true, products };
+  } catch {
+    return failure(controller.signal.aborted ? 'request timed out' : 'request or response read failed');
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+async function establishApiSession(): Promise<ApiSession> {
   try {
     // Import fetch dynamically to avoid TypeScript issues
     const { default: fetch } = await import('node-fetch');
@@ -415,7 +507,8 @@ async function establishApiSession(): Promise<ApiSession | null> {
       }
     });
 
-    if (!response.ok) {
+    if (!response.ok || response.status === 202 || response.headers.get('cf-mitigated') === 'challenge' ||
+        response.headers.get('x-amzn-waf-action')) {
       throw new Error(`Failed to fetch main page: ${response.status}`);
     }
 
@@ -431,6 +524,7 @@ async function establishApiSession(): Promise<ApiSession | null> {
 
     // Extract CSRF token from HTML
     const html = await response.text();
+    if (isChallenge(html)) throw new Error('Elstore session returned an access challenge');
     const csrfMatch = html.match(/name="csrf-token" content="([^"]+)"/);
     if (csrfMatch) {
       session.csrfToken = csrfMatch[1];
@@ -442,20 +536,11 @@ async function establishApiSession(): Promise<ApiSession | null> {
     logProgress(`API session established - CSRF: ${session.csrfToken ? 'found' : 'missing'}, XSRF: ${session.xsrfToken ? 'found' : 'missing'}, Cookies: ${session.cookies.size}`);
     return session;
   } catch (error) {
-    logError('Failed to establish API session', error);
-    return null;
+    throw new Error(`Elstore API session failed: ${error instanceof Error ? error.message : String(error)}`);
   }
 }
 
-// New batch API function for multiple products at once
-async function fetchProductsBatchFromApi(variants: ProductVariant[], session: ApiSession): Promise<ScrapedProductData[]> {
-  const results: ScrapedProductData[] = [];
-
-  if (!session || !session.fetch) {
-    logError(`No valid session for batch API call`);
-    return results;
-  }
-
+function apiHeaders(session: ApiSession): Record<string, string> {
   // Build cookie string
   const cookieString = Array.from(session.cookies.entries())
     .map((entry) => `${entry[0]}=${entry[1]}`)
@@ -491,68 +576,98 @@ async function fetchProductsBatchFromApi(variants: ProductVariant[], session: Ap
     headers['X-XSRF-TOKEN'] = session.xsrfToken;
   }
 
-  // Process variants in parallel with limited concurrency
-  const concurrency = Math.min(CONFIG.PERFORMANCE.API_BATCH_CONCURRENCY, variants.length);
-  const chunks = [];
+  return headers;
+}
 
-  for (let i = 0; i < variants.length; i += concurrency) {
-    chunks.push(variants.slice(i, i + concurrency));
-  }
-
-  for (const chunk of chunks) {
-    const promises = chunk.map(async (variant, index) => {
-      try {
-        // Add small delay between requests to avoid rate limiting
-        if (index > 0) {
-          await new Promise(resolve => setTimeout(resolve, 100)); // Fixed 100ms delay
-        }
-
-        // Make individual API call for each product (Elstore doesn't support true batch API)
-        const response = await session.fetch(`${CONFIG.SITE.API_BASE}/product/state`, {
-          method: 'POST',
-          headers,
-          body: JSON.stringify({
-            product_id: variant.product_id,
-            variant_id: variant.variant_id
-          })
-        });
-
-        if (!response.ok) {
-          const message = `API call failed for product ${variant.product_id}: ${response.status} ${response.statusText}`;
-          logError(message);
-          if (response.status === 403) {
-            throw new Error(`${message}. Aborting run to prevent incomplete data.`);
-          }
-          return null;
-        }
-
-        const apiData = await response.json();
-        return await processApiProductData(apiData, variant);
-      } catch (error) {
-        logError(`Error in API call for product ${variant.product_id}`, error);
-        if (error instanceof Error && error.message.includes('403 Forbidden')) {
-          throw error;
-        }
-        return null;
-      }
-    });
-
-    const chunkResults = await Promise.all(promises);
-
-    for (const result of chunkResults) {
-      if (result && Array.isArray(result)) {
-        // Each result is now an array of products (variants)
-        results.push(...result);
+async function collectApiProducts(variants: ProductVariant[], session: ApiSession, context: ScriptContext): Promise<void> {
+  const config = CONFIG.PERFORMANCE;
+  const headers = apiHeaders(session);
+  const deferred: ApiFailure[] = [];
+  let nextStart = 0;
+  let failures = 0;
+  let verified = 0;
+  let outputCount = 0;
+  const sleep = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));
+  const emit = (result: ApiAttempt) => {
+    if (!result.ok) return;
+    verified++;
+    for (const product of result.products) {
+      if (productPassesFilters(product, context)) {
+        console.log(JSON.stringify(product));
+        outputCount++;
       }
     }
+  };
 
-    // Minimal delay between chunks
-    if (chunks.length > 1) {
-      await new Promise(resolve => setTimeout(resolve, 50)); // Very short delay
-    }
+  // Each pause is global. No other requests are running by the time we wait.
+  // Never cap Retry-After by retrying early. Stop if it exceeds the idle budget.
+  async function pause(issues: ApiFailure[], backoff: number): Promise<void> {
+    const fatal = issues.find(issue => issue.fatal);
+    if (fatal) throw new Error(fatal.message);
+    const message = issues.reduce((a, b) => a.retryAfterMs >= b.retryAfterMs ? a : b).message;
+    if (failures >= config.API_MAX_FAILURES) throw new Error(`${message}. Stopped after ${failures} API failures`);
+    const delay = Math.max(backoff, ...issues.map(issue => issue.retryAfterMs));
+    if (delay > config.API_MAX_RETRY_DELAY_MS) throw new Error(`${message}. Retry-After too long (${delay}ms)`);
+    console.error(`WARNING: ${message}. Pausing all API requests for ${delay}ms (${issues.length} pending)`);
+    await sleep(delay);
   }
 
-  return results;
+  async function recover(issues: ApiFailure[], attempt: number): Promise<ApiFailure[]> {
+    const missing: ApiFailure[] = [];
+    if (attempt === 2) failures += issues.length;
+    await pause(issues, config.API_RETRY_DELAY_MS * (attempt - 1));
+    for (const item of issues) {
+      if (Date.now() < nextStart) await sleep(nextStart - Date.now());
+      nextStart = Date.now() + config.API_RECOVERY_INTERVAL_MS;
+      const result = await fetchApiProductOnce(item.variant, session, headers, attempt);
+      if (result.ok) {
+        emit(result);
+      } else {
+        failures++;
+        if (result.fatal || result.rateLimited) throw new Error(result.message);
+        // Even a single failed retry blocks the queue until the next permitted start.
+        if (attempt !== 3 || item !== issues[issues.length - 1]) await pause([result], config.API_RETRY_DELAY_MS);
+        missing.push(result);
+      }
+    }
+    return missing;
+  }
+
+  let index = 0;
+  let consecutiveMissing = 0;
+  let nextProgress = config.BATCH_SIZE;
+  while (index < variants.length) {
+    const pending: Promise<ApiAttempt>[] = [];
+    let pauseRequested = false;
+    while (pending.length < config.API_BATCH_CONCURRENCY && index < variants.length) {
+      if (Date.now() < nextStart) await sleep(nextStart - Date.now());
+      if (pauseRequested) break;
+      nextStart = Date.now() + config.API_MIN_INTERVAL_MS;
+      pending.push(fetchApiProductOnce(variants[index++], session, headers, 1).then(result => {
+        if (!result.ok) pauseRequested = true;
+        return result;
+      }));
+    }
+    const results = await Promise.all(pending);
+    results.forEach(emit);
+    const issues = results.filter((result): result is ApiFailure => !result.ok);
+    const missing = issues.length ? await recover(issues, 2) : [];
+    consecutiveMissing = missing.length === results.length ? consecutiveMissing + missing.length : 0;
+    deferred.push(...missing);
+    if (consecutiveMissing >= 3 || deferred.length >= config.API_MAX_DEFERRED) {
+      throw new Error(`${missing[0].message}. Stopped with ${deferred.length} unresolved products`);
+    }
+    if (index >= nextProgress || index === variants.length) {
+      logProgress(`Processed ${index}/${variants.length} products, output ${outputCount} valid products, deferred ${deferred.length}`, 2);
+      nextProgress += config.BATCH_SIZE;
+    }
+  }
+  // One final pass for isolated gaps only. Successful products are never retried.
+  if (deferred.length) {
+    const unresolved = await recover(deferred, 3);
+    if (unresolved.length) throw new Error(`${unresolved[0].message}. Incomplete run: ${unresolved.length} unresolved products`);
+  }
+  logProgress(`Scraping completed. Processed ${verified} products, output ${outputCount} valid products.`, 2);
 }
 
 // Helper function to process single API response and extract all variants
@@ -608,11 +723,11 @@ async function processApiProductData(apiData: unknown, variant: ProductVariant):
 
       // Handle Swedish price format: "7 495,50 kr" -> 7495.50
       const priceStr = formattedPrice
-        .replace(' kr', '')           // Remove " kr"
-        .replace(/\s+/g, '')          // Remove all spaces (thousand separators)
-        .replace(',', '.');           // Replace comma with dot for decimal
+        .replace(/\s+/g, '')           // Includes non-breaking spaces before the currency
+        .replace(/kr$/i, '')
+        .replace(',', '.');
 
-      const competitorPrice = parseFloat(priceStr) || 0;
+      const competitorPrice = /^\d+(?:\.\d+)?$/.test(priceStr) ? Number(priceStr) : 0;
 
       // Better stock handling - check available_stock, display_stock, and stock fields
       const availableStock = variantData.available_stock ?? 0;
@@ -708,9 +823,8 @@ async function processApiProductData(apiData: unknown, variant: ProductVariant):
 
     return products;
 
-  } catch (error) {
-    logError(`Error processing API data for product ${variant.product_id}`, error);
-    return [];
+  } catch {
+    throw new Error(`Invalid API data for product ${variant.product_id}`);
   }
 }
 
@@ -759,7 +873,7 @@ function productPassesFilters(product: ScrapedProductData, context: ScriptContex
 
 async function scrape(context: ScriptContext): Promise<void> {
   try {
-    logProgress(`Received context: ${JSON.stringify(context)}`);
+    logProgress('Starting Elstore collection');
     configureCrawleeStorage();
 
     const isTestRun = context.isTestRun;
@@ -772,8 +886,7 @@ async function scrape(context: ScriptContext): Promise<void> {
     let productUrls = await fetchSitemapUrls();
 
     if (productUrls.length === 0) {
-      logError("No product URLs found in sitemap");
-      return;
+      throw new Error("No product URLs found in sitemap");
     }
 
     // Limit URLs for testing
@@ -787,8 +900,7 @@ async function scrape(context: ScriptContext): Promise<void> {
     const productVariants = await extractProductVariants(productUrls, context);
 
     if (productVariants.length === 0) {
-      logError("No product variants found");
-      return;
+      throw new Error("No product variants found");
     }
 
     logProgress(`Found ${productVariants.length} product variants`, 1);
@@ -798,55 +910,11 @@ async function scrape(context: ScriptContext): Promise<void> {
 
     // Establish API session
     const session = await establishApiSession();
-    if (!session) {
-      logError("Failed to establish API session");
-      return;
-    }
 
-    let processedCount = 0;
-    let outputCount = 0;
-    const batchSize = CONFIG.PERFORMANCE.BATCH_SIZE;
-    // Removed unused processedProducts array
-
-    // Process products using batch API for maximum speed
-    for (let i = 0; i < productVariants.length; i += batchSize) {
-      const batch = productVariants.slice(i, i + batchSize);
-
-      logProgress(`Processing batch ${Math.floor(i / batchSize) + 1}: products ${i + 1}-${Math.min(i + batchSize, productVariants.length)}`, 2);
-
-      try {
-        // Use batch API function for parallel processing
-        const batchResults = await fetchProductsBatchFromApi(batch, session);
-        processedCount += batch.length;
-
-        // Filter and output valid products
-        for (const product of batchResults) {
-          if (product && productPassesFilters(product, context)) {
-            console.log(JSON.stringify(product));
-            outputCount++;
-
-            if (outputCount % 10 === 0) {
-              logProgress(`✓ Output ${outputCount} products so far`, 2);
-            }
-          }
-        }
-
-        // Progress update
-        logProgress(`Processed ${processedCount}/${productVariants.length} products, output ${outputCount} valid products`, 2);
-
-      } catch (error) {
-        logError(`Error processing batch ${Math.floor(i / batchSize) + 1}`, error);
-        if (error instanceof Error && error.message.includes('403 Forbidden')) {
-          throw error;
-        }
-        processedCount += batch.length;
-      }
-    }
-
-    logProgress(`Scraping completed. Processed ${processedCount} products, output ${outputCount} valid products.`, 2);
-
+    await collectApiProducts(productVariants, session, context);
   } catch (error) {
-    logError("Error in scrape function", error);
+    // The worker reports the first ERROR line in the daily operations email.
+    logError(error instanceof Error ? error.message : String(error), error);
     throw error;
   }
 }

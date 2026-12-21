@@ -1,0 +1,167 @@
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const { IntegrationSyncService } = require('../dist/integration-sync-service');
+
+const timeout = { code: '57014', message: 'canceling statement due to statement timeout' };
+const gateway = { code: '504', message: 'Gateway timeout' };
+const item = id => `<item><title>Product ${id}</title><g:gtin>${id}</g:gtin><g:price>42 SEK</g:price></item>`;
+
+async function run(t, { size = 100, extra = '', inserts = [], cleanup = [], missing = 0, rejected = 0, fetchError = false } = {}) {
+  const calls = [], updates = [], commits = new Set(), cleanups = [], deletes = [];
+  let now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  t.mock.method(global, 'setTimeout', fn => queueMicrotask(fn));
+  t.mock.method(console, 'log', () => {});
+  const url = 'https://shop.invalid/feed?key=private';
+  const items = Array.from({ length: size }, (_, i) => item(i + 1000)).join('') + extra;
+  t.mock.method(global, 'fetch', async input => {
+    assert.equal(input, url);
+    if (fetchError) throw new Error(`Cannot fetch ${url}`);
+    return { ok: true, text: async () => `<rss><channel>${items}</channel></rss>` };
+  });
+  const db = {
+    from(table) {
+      const filters = {};
+      return {
+        select() { return this; },
+        eq(key, value) { filters[key] = value; return this; },
+        in(key, values) { filters[key] = values; return this; },
+        gte() { return this; },
+        lt() { return this; },
+        single: async () => ({ data: { api_url: url, platform: 'google-feed' } }),
+        update(values) { updates.push(structuredClone(values)); return this; },
+        delete() { deletes.push(filters); return this; },
+        async insert(rows) {
+          assert.equal(table, 'temp_integrations_scraped_data');
+          calls.push(rows);
+          const { error = null, elapsed = 0, committed = !error } = inserts.shift() ?? {};
+          now += elapsed;
+          if (committed) rows.forEach(row => commits.add(row.id));
+          return { error };
+        },
+        then(resolve) {
+          let count = 0;
+          if (table === 'temp_integrations_scraped_data') {
+            assert.equal(filters.integration_run_id, 'run');
+            count = filters.id ? filters.id.filter(id => commits.has(id)).length
+              : commits.size - missing - (filters.status === 'processed' ? rejected : 0);
+          }
+          return Promise.resolve({ error: null, count }).then(resolve);
+        },
+      };
+    },
+    async rpc(name, args) {
+      if (name === 'db_now') return { data: new Date().toISOString() };
+      assert.equal(name, 'finalize_google_feed');
+      assert.equal(args.p_expected_rows, commits.size);
+      cleanups.push(args);
+      const error = cleanup.shift();
+      if (error instanceof Error) throw error;
+      return error ? { error } : { data: [{ cleaned_count: 0, deleted_temp_records: commits.size }] };
+    },
+  };
+  const result = await new IntegrationSyncService('user', 'feed', 'run', db).executeSync();
+  assert.ok(!JSON.stringify(result).includes('private'));
+  assert.ok(!JSON.stringify(updates).includes('private'));
+  assert.equal(updates.filter(update => update.started_at).length, 1);
+  assert.equal(updates.findLast(update => update.completed_at)?.status, result.success ? 'completed' : 'failed');
+  assert.equal(updates.findLast(update => update.last_sync_status)?.last_sync_status, result.success ? 'success' : 'failed');
+  return { calls, commits, result, updates, cleanups, deletes };
+}
+
+test('shrinks slow calls, keeps cross-batch EAN dedupe, and accepts a small number of rejected rows', async t => {
+  const { calls, result, cleanups, updates } = await run(t, {
+    size: 203, extra: item(1001), inserts: [{ elapsed: 5100 }], rejected: 1,
+  });
+  assert.equal(result.success, true);
+  assert.equal(result.productsProcessed, 203);
+  assert.deepEqual(calls.map(rows => rows.length), [100, 50, 50, 3]);
+  assert.equal(new Set(calls.flat().map(row => row.id)).size, 203);
+  assert.deepEqual(cleanups, [{ p_integration_run_id: 'run', p_expected_rows: 203 }]);
+  assert.ok(updates.filter(update => update.log_details).length < result.logDetails.length);
+  assert.deepEqual(updates.at(-1).log_details, result.logDetails);
+});
+
+test('splits a confirmed statement timeout in place and keeps the original row objects', async t => {
+  const { calls, result, cleanups } = await run(t, { size: 5, inserts: [{ error: timeout }] });
+  assert.equal(result.productsProcessed, 5);
+  assert.deepEqual(calls.map(rows => rows.length), [5, 3, 2]);
+  calls.slice(1).flat().forEach((row, i) => assert.equal(row, calls[0][i]));
+  assert.equal(cleanups.length, 1);
+});
+
+test('lost insert response retries identical IDs and counts a confirmed replay once', async t => {
+  const { calls, result, commits } = await run(t, {
+    inserts: [{ error: gateway, committed: true }, { error: { code: '23505', message: 'duplicate key' } }],
+  });
+  assert.equal(result.success, true);
+  assert.equal(calls[0], calls[1]);
+  assert.equal(commits.size, 100);
+  assert.equal(result.productsProcessed, 100);
+});
+
+test('failed second half retains first-half progress and never clears product data', async t => {
+  const { calls, result, cleanups, deletes, updates } = await run(t, {
+    size: 2, inserts: [{ error: timeout }, {}, ...Array(3).fill({ error: timeout })],
+  });
+  assert.equal(result.success, false);
+  assert.equal(result.productsProcessed, 1);
+  assert.equal(updates.findLast(update => update.completed_at).products_processed, 1);
+  assert.deepEqual(calls.map(rows => rows.length), [2, 1, 1, 1, 1]);
+  assert.equal(cleanups.length, 0);
+  assert.deepEqual(deletes, [{ integration_run_id: 'run' }]);
+});
+
+for (const options of [{ missing: 1 }, { rejected: 90 }, { size: 0, extra: '<item><g:price>42</g:price></item>' }]) {
+  test(`incomplete staging blocks destructive cleanup ${JSON.stringify(options)}`, async t => {
+    const { result, cleanups } = await run(t, options);
+    assert.equal(result.success, false);
+    assert.equal(cleanups.length, 0);
+  });
+}
+
+test('malformed XML stops before writes or cleanup even when whole product tags exist', async t => {
+  const { calls, result, cleanups } = await run(t, {extra: '<item>'});
+  assert.equal(result.success, false);
+  assert.match(result.errorMessage, /Invalid Google Feed XML/);
+  assert.equal(calls.length, 0);
+  assert.equal(cleanups.length, 0);
+});
+
+test('cleanup retries after an explicit database statement timeout', async t => {
+  const { result, cleanups } = await run(t, { cleanup: [timeout] });
+  assert.equal(result.success, true);
+  assert.equal(cleanups.length, 2);
+});
+
+for (const cleanup of [[timeout, timeout], [gateway], [new Error('connection lost')], [{ code: '57014', message: 'user cancel' }]]) {
+  test(`cleanup fails safely without replay or removal of evidence: ${cleanup[0].message}`, async t => {
+    const { result, cleanups, deletes } = await run(t, { cleanup: [...cleanup] });
+    assert.equal(result.success, false);
+    assert.match(result.errorMessage, /cleanup failed/);
+    assert.equal(cleanups.length, cleanup.length);
+    assert.equal(deletes.length, 0);
+  });
+}
+
+test('feed URL stays out of logs even if fetch echoes the source', async t => {
+  const { result, cleanups } = await run(t, { fetchError: true });
+  assert.equal(result.success, false);
+  assert.equal(cleanups.length, 0);
+});
+
+test('PrestaShop keeps its staging RPC and retries the full batch', async t => {
+  t.mock.method(global, 'setTimeout', fn => queueMicrotask(fn));
+  t.mock.method(console, 'log', () => {});
+  const calls = [];
+  const service = new IntegrationSyncService('user', 'feed', 'run', {
+    async rpc(name, args) {
+      calls.push({ name, args });
+      return { error: calls.length === 1 ? timeout : null };
+    },
+  });
+  service.log = () => {};
+  const rows = [{ sku: 'first' }, { sku: 'second' }];
+  await service.stageBatchWithRetry(rows, 1, 1);
+  assert.deepEqual(calls, Array(2).fill({ name: 'stage_integration_batch', args: { p_rows: rows, p_run_id: 'run' } }));
+});

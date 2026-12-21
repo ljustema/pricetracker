@@ -9,6 +9,7 @@
   },
   "scripts": {
     "build": "tsc",
+    "test": "npm run build && node --test tests/*.test.cjs",
     "start": "node dist/worker.js",
     "dev": "tsc && node dist/worker.js"
   },
