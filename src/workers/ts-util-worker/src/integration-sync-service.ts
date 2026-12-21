@@ -6,8 +6,8 @@ import { XMLParser, XMLValidator } from 'fast-xml-parser';
 interface SyncResult {
   success: boolean;
   productsProcessed: number;
-  productsUpdated: number;
-  productsCreated: number;
+  productsUpdated: number | null;
+  productsCreated: number | null;
   errorMessage?: string;
   logDetails?: Record<string, unknown>[];
 }
@@ -191,6 +191,31 @@ export class IntegrationSyncService {
     return count || 0;
   }
 
+  // finalize_google_feed stamps each distinct matched product with this run's
+  // started_at. A tenant-wide updated_at range also counts concurrent scrapers.
+  private async recordGoogleFeedStats(result: SyncResult, matched?: number): Promise<void> {
+    try {
+      if (!this.runStartedAt || !matched || !Number.isSafeInteger(matched) || matched < 0 || matched > result.productsProcessed) {
+        throw new Error('Invalid matched product count or start time');
+      }
+      const { count, error } = await this.supabase.from('products')
+        .select('id', { count: 'exact', head: true })
+        .eq('user_id', this.userId)
+        .eq('last_integration_sync_at', this.runStartedAt)
+        .gte('created_at', this.runStartedAt);
+      if (error) throw new Error(error.message);
+      if (count == null || count < 0 || count > matched) throw new Error('Invalid created product count');
+      result.productsCreated = count;
+      result.productsUpdated = matched - count;
+      this.log('info', 'FINAL_STATS',
+        `Final stats: Processed: ${result.productsProcessed}, Created: ${count}, Updated: ${result.productsUpdated}`);
+    } catch (error) {
+      // Finalization has already committed. Leave the split unknown rather than
+      // inventing counts or replaying a successful import after a read failure.
+      this.log('warn', 'FEED_STATS_ERROR', `Google Feed statistics unavailable: ${error instanceof Error ? error.message : 'Unknown error'}`);
+    }
+  }
+
   /**
    * Start a heartbeat to keep the progress timestamp updated
    */
@@ -257,15 +282,17 @@ export class IntegrationSyncService {
     status: 'processing' | 'completed' | 'failed',
     stats?: {
       productsProcessed?: number;
-      productsUpdated?: number;
-      productsCreated?: number;
+      productsUpdated?: number | null;
+      productsCreated?: number | null;
     },
     errorMessage?: string
   ): Promise<void> {
     const updateData: Record<string, unknown> = { status };
 
     if (status === 'processing') {
-      if (!this.feed || !stats) updateData.started_at = new Date().toISOString();
+      // Keep the original Postgres precision for the Google Feed finalization marker.
+      if (!stats) updateData.started_at = this.runStartedAt ?? new Date().toISOString();
+      else if (!this.feed) updateData.started_at = new Date().toISOString();
       // Initialize last_progress_update when starting processing
       updateData.last_progress_update = new Date().toISOString();
     } else if (status === 'completed' || status === 'failed') {
@@ -475,9 +502,6 @@ export class IntegrationSyncService {
    * Execute the sync process for a Google Feed XML integration
    */
   private async syncGoogleFeed(integration: Integration, feed: FeedProgress): Promise<SyncResult> {
-    let productsUpdated = 0;
-    let productsCreated = 0;
-
     this.log('info', 'FEED_FETCH', 'Fetching Google Feed XML');
 
     try {
@@ -570,18 +594,12 @@ export class IntegrationSyncService {
       }
       this.log('info', 'STAGING_COMPLETE', `Verified ${productsProcessed} rows staged, ${processed.count} processed`);
 
-      // Compute created/updated counts from the products table using the run window.
-      // See the equivalent comment in syncPrestashop for the bug this replaces.
-      productsCreated = await this.countCreatedSinceRunStart();
-      productsUpdated = await this.countUpdatedSinceRunStart();
-      this.log('info', 'FINAL_STATS',
-        `Final stats: Processed: ${productsProcessed}, Created: ${productsCreated}, Updated: ${productsUpdated}`);
-
+      // The exact matched set is known only after successful finalization.
       return {
         success: true,
         productsProcessed,
-        productsUpdated,
-        productsCreated,
+        productsUpdated: null,
+        productsCreated: null,
         logDetails: this.logs,
       };
 
@@ -1025,6 +1043,9 @@ export class IntegrationSyncService {
           }
           this.log('info', 'CLEANUP_COMPLETE',
             `Cleanup complete: ${cleaned} products cleared, ${deleted} temp records deleted`);
+          if (this.feed) {
+            await this.recordGoogleFeedStats(result, cleanupResult[0].updated_timestamps);
+          }
         } else if (this.feed) {
           throw new Error('Missing cleanup acknowledgement');
         }

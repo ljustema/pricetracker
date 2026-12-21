@@ -4,10 +4,12 @@ const { IntegrationSyncService } = require('../dist/integration-sync-service');
 
 const timeout = { code: '57014', message: 'canceling statement due to statement timeout' };
 const gateway = { code: '504', message: 'Gateway timeout' };
+const startedAt = '2026-12-21T09:00:00.123456+00:00';
 const item = id => `<item><title>Product ${id}</title><g:gtin>${id}</g:gtin><g:price>42 SEK</g:price></item>`;
 
-async function run(t, { size = 100, extra = '', inserts = [], cleanup = [], missing = 0, rejected = 0, fetchError = false } = {}) {
-  const calls = [], updates = [], commits = new Set(), cleanups = [], deletes = [];
+async function run(t, { size = 100, extra = '', inserts = [], cleanup = [], missing = 0, rejected = 0, fetchError = false,
+  matched = size - rejected, products = [], statsError = null } = {}) {
+  const calls = [], updates = [], commits = new Set(), cleanups = [], deletes = [], productQueries = [];
   let now = Date.now();
   t.mock.method(Date, 'now', () => now);
   t.mock.method(global, 'setTimeout', fn => queueMicrotask(fn));
@@ -22,11 +24,12 @@ async function run(t, { size = 100, extra = '', inserts = [], cleanup = [], miss
   const db = {
     from(table) {
       const filters = {};
+      let selectOptions, createdSince;
       return {
-        select() { return this; },
+        select(_, options) { selectOptions = options; return this; },
         eq(key, value) { filters[key] = value; return this; },
         in(key, values) { filters[key] = values; return this; },
-        gte() { return this; },
+        gte(key, value) { if (key === 'created_at') createdSince = value; return this; },
         lt() { return this; },
         single: async () => ({ data: { api_url: url, platform: 'google-feed' } }),
         update(values) { updates.push(structuredClone(values)); return this; },
@@ -41,6 +44,12 @@ async function run(t, { size = 100, extra = '', inserts = [], cleanup = [], miss
         },
         then(resolve) {
           let count = 0;
+          if (table === 'products') {
+            productQueries.push({ filters, selectOptions, createdSince, cleanupCalls: cleanups.length });
+            if (statsError) return Promise.resolve({ error: statsError }).then(resolve);
+            count = products.filter(p => p.created_at >= createdSince &&
+              Object.entries(filters).every(([key, value]) => p[key] === value)).length;
+          }
           if (table === 'temp_integrations_scraped_data') {
             assert.equal(filters.integration_run_id, 'run');
             count = filters.id ? filters.id.filter(id => commits.has(id)).length
@@ -51,13 +60,13 @@ async function run(t, { size = 100, extra = '', inserts = [], cleanup = [], miss
       };
     },
     async rpc(name, args) {
-      if (name === 'db_now') return { data: new Date().toISOString() };
+      if (name === 'db_now') return { data: startedAt };
       assert.equal(name, 'finalize_google_feed');
       assert.equal(args.p_expected_rows, commits.size);
       cleanups.push(args);
       const error = cleanup.shift();
       if (error instanceof Error) throw error;
-      return error ? { error } : { data: [{ cleaned_count: 0, deleted_temp_records: commits.size }] };
+      return error ? { error } : { data: [{ cleaned_count: 0, deleted_temp_records: commits.size, updated_timestamps: matched }] };
     },
   };
   const result = await new IntegrationSyncService('user', 'feed', 'run', db).executeSync();
@@ -66,8 +75,45 @@ async function run(t, { size = 100, extra = '', inserts = [], cleanup = [], miss
   assert.equal(updates.filter(update => update.started_at).length, 1);
   assert.equal(updates.findLast(update => update.completed_at)?.status, result.success ? 'completed' : 'failed');
   assert.equal(updates.findLast(update => update.last_sync_status)?.last_sync_status, result.success ? 'success' : 'failed');
-  return { calls, commits, result, updates, cleanups, deletes };
+  return { calls, commits, result, updates, cleanups, deletes, productQueries };
 }
+
+test('only finalized Google matches count, excluding other writes, rejected rows and repeat matches', async t => {
+  const before = '2026-12-21T08:55:00+00:00';
+  const after = '2026-12-21T09:05:00+00:00';
+  const product = { user_id: 'user', last_integration_sync_at: startedAt, created_at: after };
+  const products = [
+    product, { ...product, created_at: startedAt },
+    ...Array(96).fill({ ...product, created_at: before }),
+    ...Array(800).fill({ ...product, last_integration_sync_at: null }), // concurrent scraper
+    { ...product, last_integration_sync_at: before }, // older feed
+    { ...product, user_id: 'other' },
+  ];
+  const { result, updates, productQueries } = await run(t, { rejected: 1, matched: 98, products });
+  assert.equal(result.success, true);
+  assert.equal(updates.find(u => u.started_at).started_at, startedAt);
+  assert.deepEqual(productQueries, [{
+    filters: { user_id: 'user', last_integration_sync_at: startedAt },
+    selectOptions: { count: 'exact', head: true }, createdSince: startedAt, cleanupCalls: 1,
+  }]);
+  assert.equal(result.productsProcessed, 100);
+  assert.equal(result.productsCreated, 2);
+  assert.equal(result.productsUpdated, 96);
+  const completed = updates.find(u => u.status === 'completed');
+  assert.equal(completed.products_created, 2);
+  assert.equal(completed.products_updated, 96);
+});
+
+test('a failed statistics read after finalization leaves counts unknown without replaying cleanup', async t => {
+  const { result, cleanups, deletes, updates } = await run(t, { statsError: gateway });
+  assert.equal(result.success, true);
+  assert.equal(cleanups.length, 1);
+  assert.equal(deletes.length, 0);
+  const completed = updates.find(u => u.status === 'completed');
+  assert.equal(completed.products_created, null);
+  assert.equal(completed.products_updated, null);
+  assert.ok(result.logDetails.some(l => l.phase === 'FEED_STATS_ERROR'));
+});
 
 test('shrinks slow calls, keeps cross-batch EAN dedupe, and accepts a small number of rejected rows', async t => {
   const { calls, result, cleanups, updates } = await run(t, {
@@ -75,6 +121,8 @@ test('shrinks slow calls, keeps cross-batch EAN dedupe, and accepts a small numb
   });
   assert.equal(result.success, true);
   assert.equal(result.productsProcessed, 203);
+  assert.equal(result.productsCreated, 0);
+  assert.equal(result.productsUpdated, 202);
   assert.deepEqual(calls.map(rows => rows.length), [100, 50, 50, 3]);
   assert.equal(new Set(calls.flat().map(row => row.id)).size, 203);
   assert.deepEqual(cleanups, [{ p_integration_run_id: 'run', p_expected_rows: 203 }]);
@@ -136,11 +184,12 @@ test('cleanup retries after an explicit database statement timeout', async t => 
 
 for (const cleanup of [[timeout, timeout], [gateway], [new Error('connection lost')], [{ code: '57014', message: 'user cancel' }]]) {
   test(`cleanup fails safely without replay or removal of evidence: ${cleanup[0].message}`, async t => {
-    const { result, cleanups, deletes } = await run(t, { cleanup: [...cleanup] });
+    const { result, cleanups, deletes, productQueries } = await run(t, { cleanup: [...cleanup] });
     assert.equal(result.success, false);
     assert.match(result.errorMessage, /cleanup failed/);
     assert.equal(cleanups.length, cleanup.length);
     assert.equal(deletes.length, 0);
+    assert.equal(productQueries.length, 0);
   });
 }
 
