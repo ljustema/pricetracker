@@ -1,6 +1,7 @@
 import 'dotenv/config';
 import { StringDecoder } from 'string_decoder';
 import { OrderedLines, KeyedTasks } from './ordered-lines';
+import { legacyLjusbutikFailure, loadLjusbutikPlan } from './ljusbutik-catalog';
 import { debugLog, logToDatabase } from './debug-logger'; // Import our debug logger
 
 // Log that the worker has started
@@ -335,7 +336,7 @@ async function fetchAndProcessJob() {
     // 3. Fetch the scraper script and related information
     const { data: scraper, error: scraperError } = await supabase
       .from('scrapers')
-      .select('typescript_script, script_metadata, filter_by_active_brands, scrape_only_own_products, supplier_id, competitor_id')
+      .select('typescript_script, script_metadata, filter_by_active_brands, scrape_only_own_products, supplier_id, competitor_id, user_id, url')
       .eq('id', job.scraper_id)
       .single();
 
@@ -415,6 +416,10 @@ async function fetchAndProcessJob() {
     let ownProductSkuBrands: { sku: string; brand: string; brand_id?: string }[] = [];
     let lampanCatalog: unknown = null;
     const usesLampanCatalog = scraper.script_metadata?.catalog_plan === 'lampan_v1';
+    const ljusbutik = scraper.script_metadata?.catalog_plan === 'ljusbutik_v1'
+      ? await loadLjusbutikPlan(claimedJob, scraper, supabase) : null;
+    const legacyLjusbutik = !scraper.script_metadata?.catalog_plan && !job.is_test_run && !job.is_validation_run &&
+      /^https?:\/\/(?:www\.)?ljusbutik\.se(?:[/?#]|$)/i.test(scraper.url);
     const { fetchAllCatalogRows } = await import('./catalog-context');
 
     if (usesLampanCatalog) {
@@ -428,7 +433,14 @@ async function fetchAndProcessJob() {
         logStructured(job.id, 'info', 'SETUP', `Loaded complete Lampan catalog: ${result.data.ownProducts.length} own products, ${result.data.brands.length} brands, ${result.data.known.length} known URLs`);
     }
 
-    if (scraper.filter_by_active_brands && !usesLampanCatalog) {
+    if (ljusbutik?.catalog) {
+        const { brands, ownProducts, known } = ljusbutik.catalog;
+        activeBrandNames = brands.flatMap((brand: any) => [brand.name, ...brand.aliases]);
+        activeBrandIds = brands.map((brand: any) => brand.id);
+        logStructured(job.id, 'info', 'SETUP', `Loaded Ljusbutik catalog: ${ownProducts.length} own products, ${brands.length} brands, ${known.length} known URLs`);
+    }
+
+    if (scraper.filter_by_active_brands && !usesLampanCatalog && !ljusbutik) {
         logStructured(job.id, 'info', 'SETUP', 'Fetching active brands for filtering...');
         const brands = await fetchAllCatalogRows((from, to) => supabase
             .from('brands')
@@ -443,7 +455,7 @@ async function fetchAndProcessJob() {
         }
     }
 
-    if (scraper.scrape_only_own_products && !usesLampanCatalog) {
+    if (scraper.scrape_only_own_products && !usesLampanCatalog && !ljusbutik) {
         logStructured(job.id, 'info', 'SETUP', 'Fetching own product identifiers for filtering...');
         const products = await fetchAllCatalogRows((from, to) => supabase
             .from('products')
@@ -584,6 +596,7 @@ async function fetchAndProcessJob() {
           isValidation: job.is_validation_run ?? false, // Assuming a field like is_validation_run on the job, or default
           run_id: job.id,
           ...(usesLampanCatalog && { lampanCatalog }),
+          ...(ljusbutik?.catalog && { ljusbutikCatalog: ljusbutik.catalog }),
           // Include supplier information if this is a supplier scraper
           ...(supplierInfo && { supplierInfo }),
         };
@@ -716,6 +729,8 @@ async function fetchAndProcessJob() {
         let stdoutData = '';
         let stderrData = '';
         const scriptErrors: string[] = [];
+        let lastExplicitError: string | null = null;
+        let legacyCoverageError: string | null = null;
         let lastOutputTime = Date.now(); // Track last activity time
 
         // Log that the process was spawned
@@ -754,20 +769,19 @@ async function fetchAndProcessJob() {
         let stdoutChain: Promise<void> = Promise.resolve();
         const stdoutDecoder = new StringDecoder('utf8');
         const { handleCatalogEvent } = await import('./catalog-events');
-        childProcess.stdout?.on('data', (data: Buffer) => {
-          lastOutputTime = Date.now();
-          stdoutChain = stdoutChain.then(async () => {
+        const processStdout = async (chunk: string) => {
             lastOutputTime = Date.now(); // Update activity timestamp
-            stdoutData += stdoutDecoder.write(data);
+            stdoutData += chunk;
             // Process line by line
             let newlineIndex;
             while ((newlineIndex = stdoutData.indexOf('\n')) >= 0) {
                 const line = stdoutData.substring(0, newlineIndex).trim();
                 stdoutData = stdoutData.substring(newlineIndex + 1);
                 if (line) {
+                    if (legacyLjusbutik) legacyCoverageError ??= legacyLjusbutikFailure(line);
                     // Check if the line looks like a log message (not JSON)
                     if (line.startsWith('INFO') || line.startsWith('DEBUG') || line.startsWith('WARN') ||
-                        line.startsWith('ERROR') || line.includes('CheerioCrawler:')) {
+                        line.startsWith('ERROR') || (line.includes('CheerioCrawler:') && !(ljusbutik && line.startsWith('{')))) {
                         // This is a log message, not a product - log it and continue
                         if (job) {
                             logStructured(job.id, 'info', 'SCRIPT_LOG', `STDOUT: ${line}`);
@@ -777,9 +791,14 @@ async function fetchAndProcessJob() {
 
                     try {
                         const product = JSON.parse(line);
-                        if (product?.type === 'lampan_url_checks') {
+                        if (product?.type === 'lampan_url_checks' || product?.type === 'ljusbutik_url_checks') {
                             try {
-                                await handleCatalogEvent(product, usesLampanCatalog, claimedJob.scraper_id, supabase);
+                                if (product.type === 'ljusbutik_url_checks') {
+                                    if (!ljusbutik) throw new Error('Unexpected Ljusbutik URL check event');
+                                    await ljusbutik.recordChecks(product);
+                                } else {
+                                    await handleCatalogEvent(product, usesLampanCatalog, claimedJob.scraper_id, supabase);
+                                }
                             } catch (error) {
                                 const message = error instanceof Error ? error.message : String(error);
                                 scriptErrors.push(message);
@@ -794,7 +813,11 @@ async function fetchAndProcessJob() {
                         const hasValidPrice = hasCompetitorPrice || hasSupplierPrice;
 
                         if (hasName && hasValidPrice) {
-                            productsBuffer.push(product as _ScrapedProductData);
+                            if (!ljusbutik?.preview) {
+                                // The subprocess cannot override the job's competitor.
+                                if (ljusbutik) product.competitor_id = claimedJob.fetched_competitor_id;
+                                productsBuffer.push(product as _ScrapedProductData);
+                            }
                             productCount++;
 
                             // Update product count in database every 10 products
@@ -827,6 +850,10 @@ async function fetchAndProcessJob() {
                                 } catch (err) {
                                     const errorMessage = err instanceof Error ? err.message : String(err);
                                     logStructured(job.id, 'error', 'DB_BATCH_SAVE', `Failed to save product batch: ${errorMessage}`);
+                                    if (ljusbutik) {
+                                        scriptErrors.push(`Failed to save Ljusbutik price batch: ${errorMessage}`);
+                                        continue;
+                                    }
 
                                     // Check if this is a constraint violation that should abort the scraper
                                     if (errorMessage.includes('check_price_consistency') ||
@@ -848,6 +875,9 @@ async function fetchAndProcessJob() {
                             }
                         }
                     } catch (_e) {
+                        if (ljusbutik && line.startsWith('{')) {
+                            scriptErrors.push('Invalid Ljusbutik JSON output');
+                        }
                         // Instead of warning about JSON decode failure, treat it as a log message
                         if (job) {
                             logStructured(job.id, 'info', 'SCRIPT_LOG', `STDOUT: ${line}`);
@@ -855,7 +885,10 @@ async function fetchAndProcessJob() {
                     }
                 }
             }
-          }).catch((error: unknown) => {
+        };
+        childProcess.stdout?.on('data', (data: Buffer) => {
+          lastOutputTime = Date.now();
+          stdoutChain = stdoutChain.then(() => processStdout(stdoutDecoder.write(data))).catch((error: unknown) => {
             const message = error instanceof Error ? error.message : String(error);
             scriptErrors.push(message);
             logStructured(claimedJob.id, 'error', 'STDOUT_PROCESSING', message);
@@ -868,6 +901,7 @@ async function fetchAndProcessJob() {
                 line = line.trim();
                 if (!line) return;
                 stderrData += line + '\n'; // Store for potential error details
+                if (legacyLjusbutik) legacyCoverageError ??= legacyLjusbutikFailure(line);
 
                 // Log all stderr output to the debug log for better debugging
                 debugLog(`STDERR: ${line}`);
@@ -952,12 +986,16 @@ async function fetchAndProcessJob() {
                     }
                 } else if (line.startsWith("ERROR:") && job) {
                     const errorLine = line.substring(6).trim();
+                    if (ljusbutik && errorLine) lastExplicitError = errorLine;
                     logStructured(job.id, 'error', 'SCRIPT_LOG', errorLine);
                     scriptErrors.push(errorLine);
                 } else if (line.startsWith("WARNING:") && job) {
                     // Log warnings but don't add to scriptErrors (they shouldn't fail the job)
                     const warningLine = line.substring(8).trim();
                     logStructured(job.id, 'warn', 'SCRIPT_WARNING', warningLine);
+                } else if (ljusbutik && /^at\s/.test(line)) {
+                    // Keep the stack for diagnostics, without treating each frame as a failure.
+                    logStructured(claimedJob.id, 'debug', 'SCRIPT_STACKTRACE', line);
                 } else if (
                     job && (
                     line.includes("Error:") ||
@@ -988,13 +1026,13 @@ async function fetchAndProcessJob() {
                     } else {
                         // Capture error-like messages that don't have the ERROR: prefix
                         logStructured(job.id, 'error', 'SCRIPT_ERROR', line);
-                        scriptErrors.push(line);
+                        if (!ljusbutik || line.replace(/^\w*Error:\s*/, '') !== lastExplicitError) scriptErrors.push(line);
                     }
                 } else if (line.includes("at ") && (line.includes(".js:") || line.includes(".ts:")) && job) {
                     // This looks like a stack trace line
                     logStructured(job.id, 'debug', 'SCRIPT_STACKTRACE', line);
                     // Add to errors if we've seen an error recently
-                    if (scriptErrors.length > 0) {
+                    if (!ljusbutik && scriptErrors.length > 0) {
                         scriptErrors.push(line);
                     }
                 } else if (job) {
@@ -1064,6 +1102,7 @@ async function fetchAndProcessJob() {
                 try {
                     await stdoutChain;
                     stdoutData += stdoutDecoder.end();
+                    if ((ljusbutik || legacyLjusbutik) && stdoutData.trim()) await processStdout('\n');
                     await stderrLines.finish();
                 } catch (error) {
                     reject(error instanceof Error ? error : new Error(String(error)));
@@ -1078,13 +1117,13 @@ async function fetchAndProcessJob() {
                 }
 
                 logStructured(job.id, 'info', 'SUBPROCESS_EXEC', `Script finished with exit code: ${code}`);
-                logToDatabase(job.id, `Process exited with code: ${code}`);
+                if (!ljusbutik) logToDatabase(job.id, `Process exited with code: ${code}`);
 
                 // Debug log the exit code
                 debugLog(`Process exited with code: ${code}`);
 
                 // If the process failed, log the stderr output
-                if (code !== 0) {
+                if (code !== 0 && !ljusbutik) {
                     // Log the full stderr output for debugging
                     debugLog(`Process exited with non-zero code ${code}. Full stderr output:`);
                     debugLog(stderrData);
@@ -1187,6 +1226,7 @@ async function fetchAndProcessJob() {
                     } catch (err) {
                         const batchErrorMessage = err instanceof Error ? err.message : String(err);
                         logStructured(job.id, 'error', 'DB_BATCH_SAVE', `Failed to save final product batch: ${batchErrorMessage}`);
+                        if (ljusbutik) scriptErrors.push(`Failed to save final Ljusbutik price batch: ${batchErrorMessage}`);
 
                         // Check if this is a constraint violation that should fail the job
                         if (batchErrorMessage.includes('check_price_consistency') ||
@@ -1198,7 +1238,7 @@ async function fetchAndProcessJob() {
                             finalStatus = 'failed';
                             errorMessage = `Database constraint violation: ${batchErrorMessage}`;
                             errorDetails = batchErrorMessage;
-                        } else {
+                        } else if (!ljusbutik) {
                             // For other errors, log but don't fail the job if we've processed most data successfully
                             logStructured(job.id, 'warn', 'DB_BATCH_SAVE', `Final batch save failed but job will be marked as completed since main processing succeeded.`);
                         }
@@ -1222,7 +1262,19 @@ async function fetchAndProcessJob() {
                     logStructured(job.id, 'error', 'PRODUCT_COUNT_UPDATE', `Error updating final product count: ${errorMessage}`);
                 }
 
-                if (code === 0) {
+                // Decide after the last price batch, even when the scraper exits
+                // with a coverage error. The explicit message is more useful than
+                // a generic exit code or a count of stderr lines.
+                if ((code === 0 && legacyCoverageError) ||
+                    (ljusbutik && (code !== 0 || scriptErrors.length || (!ljusbutik.preview && !productCount)))) {
+                    finalStatus = 'failed';
+                    errorMessage = legacyCoverageError || lastExplicitError || scriptErrors[0] || (code !== 0
+                        ? `Ljusbutik script exited unexpectedly (code ${code})` : 'Ljusbutik returned no products');
+                    errorDetails = JSON.stringify({
+                        exitCode: code, primaryError: errorMessage, scriptErrors, productCount, fullStderr: stderrData.trim(),
+                    });
+                    logStructured(job.id, 'error', 'JOB_COMPLETION', errorMessage);
+                } else if (code === 0) {
                     // For test runs, always mark as completed even if there are script errors
                     if (job.is_test_run) {
                         finalStatus = 'completed';

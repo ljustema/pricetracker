@@ -87,3 +87,38 @@ cd src/workers/ts-worker
 npm ci
 npm test
 ```
+
+## Stockholms Ljusbutik · December 22, 2026
+
+The TypeScript worker and the stored scraper use the metadata field
+`catalog_plan: "ljusbutik_v1"`. Deploy the worker first. Publish the script
+and metadata together on the existing scraper after checking its updated_at.
+The catalog RPC supplies current Ljustema product identifiers, brand aliases,
+known URLs and previously checked pages. No competitor IDs are hardcoded.
+
+A run refreshes up to 34 known offers in oldest-first order. Up to 20 more
+pages are selected from the public product sitemaps within a total budget
+of 38 article pages. Unseen URLs with a relevant brand or supplier SKU in
+the slug get priority. Discovery rotates using competitor_url_checks and
+reserves space for less predictable names. A URL check never refreshes a
+price. Only a positive SEK offer from an identifiable product page matching
+the active own catalog can enter price processing. A known URL additionally
+requires the expected product ID. Variant selectors do not verify other
+variants. The 72-hour export rule remains in effect.
+
+Each request follows the previous response by at least six seconds. Timeouts
+and transient failures allow at most two retries with increasing delays.
+HTTP 429 waits at least 60 then 120 seconds. Retry-After takes precedence
+if longer. Stop on a requested wait over 180 seconds, persistent 429,
+access denial or three consecutive failing product pages.
+
+The LJUSBUTIK_COVERAGE summary in scraper_runs.progress_messages distinguishes
+planned pages from the whole sitemap. Fewer than 90% of planned pages checked
+or fewer than 90% of planned known offers matched, no prices, an unreadable
+sitemap or a fatal collection error results in a failed run and a descriptive
+operations warning. Valid rows delivered before a failure are still saved.
+For comparison with the daily report check the actual verified_at values
+in competitor_price_observations and the fresh matching export.
+
+Run node --test tests/ljusbutik-recovery.test.cjs from the repository root
+and npm test in src/workers/ts-worker.
