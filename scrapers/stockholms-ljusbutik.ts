@@ -11,12 +11,13 @@ const REQUEST_GAP = 6000;
 const MAX_WAIT = 180000;
 const MIN_COVERAGE = 0.9;
 const PAGE_BUDGET = 38;
-const DISCOVERY_BUDGET = 20;
 const CONFIG = {
   FILTERING: { ENABLED: false, BY_BRAND: { ENABLED: false }, BY_OWN_PRODUCTS: { ENABLED: false } }
 };
 
 interface Catalog {
+  pacing?: PaceState;
+  blockedUntil?: string | null;
   version: number;
   urlChecks: boolean;
   brands: Array<{id: string; name: string; aliases: string[]}>;
@@ -27,10 +28,10 @@ interface Catalog {
 
 function getMetadata() {
   return {
-    name: 'Stockholms Ljusbutik Product Scraper', version: '2.0.0',
+    name: 'Stockholms Ljusbutik Product Scraper', version: '2.1.0',
     description: 'Refresh previously matched products first, then rotate discovery across the sitemap',
     target_url: BASE, required_libraries: ['cheerio','fast-xml-parser','yargs'],
-    batch_size: 1, max_concurrency: 1, collection_strategy: 'scraping', catalog_plan: 'ljusbutik_v1',
+    batch_size: 1, max_concurrency: 1, collection_strategy: 'scraping', catalog_plan: 'ljusbutik_v1', adaptive_pacing: true,
   };
 }
 
@@ -53,13 +54,15 @@ function retryDelay(value: string | null, now: number): number {
 
 // A single queue for the index, product sitemaps and detail pages. No parallel
 // requests, no rotating sessions. A long Retry-After ends the entire run.
-function transport(request = fetch, wait = sleep, now = Date.now) {
+function transport(request = fetch, wait = sleep, now = Date.now,
+    onPressure: (status: number, after: number, exhausted: boolean) => void = () => {},
+    gap = REQUEST_GAP) {
   let first = true;
   return async (url: string): Promise<string> => {
-    if (!PRODUCT.test(url) && !SITEMAP.test(url) && url !== BASE + '/sitemap.xml') {
+    if (!PRODUCT.test(url) && !SITEMAP.test(url) && url !== BASE + '/sitemap.xml' && url !== BRAND_MAP && !isListing(url)) {
       throw new StopRun('Unexpected sitemap or product host/path');
     }
-    let delay = first ? 0 : REQUEST_GAP;
+    let delay = first ? 0 : gap;
     first = false;
     for (let attempt = 0; ; attempt++) {
       if (delay) await wait(delay);
@@ -67,15 +70,27 @@ function transport(request = fetch, wait = sleep, now = Date.now) {
       try {
         const response = await request(url, {
           redirect: 'manual', signal: AbortSignal.timeout(25000),
-          headers: { 'User-Agent': 'PriceTracker/2.0 (+https://www.ljustema.se/)', Accept: PRODUCT.test(url) ? 'text/html' : 'application/xml,text/xml' },
+          headers: { 'User-Agent': 'PriceTracker/2.0 (+https://www.ljustema.se/)', Accept: (PRODUCT.test(url) || isListing(url)) ? 'text/html' : 'application/xml,text/xml' },
         });
-        if (response.status === 200) return await response.text();
+        if (response.status === 200) {
+          const content = await response.text();
+          if (/<title>[^<]*(?:just a moment|access denied|captcha)/i.test(content)) {
+            onPressure(403, 0, true);
+            throw new StopRun('Access denied at ' + url);
+          }
+          return content;
+        }
         status = response.status;
         after = retryDelay(response.headers.get('retry-after'), now());
         reason = 'HTTP ' + status;
         await response.body?.cancel().catch(() => undefined);
       } catch (error) {
+        if (error instanceof StopRun) throw error;
         reason = error instanceof Error ? error.message : 'network failure';
+      }
+      if (!status || [401,403,408,429].includes(status) || status >= 500 || after) {
+        gap = Math.max(gap, 2 * REQUEST_GAP);
+        onPressure(status, after, attempt >= 2);
       }
       const detail = reason + ' at ' + url;
       if (status === 403 || status === 401 || after > MAX_WAIT) {
@@ -86,7 +101,7 @@ function transport(request = fetch, wait = sleep, now = Date.now) {
         if (status === 429 || after > 0) throw new StopRun(detail + ' after retries');
         throw new Error(detail + ' after retries');
       }
-      delay = Math.max(after, (status === 429 ? 60000 : 10000) * 2 ** attempt);
+      delay = Math.max(gap, after, (status === 429 ? 60000 : 10000) * 2 ** attempt);
       logProgress(detail + '. Waiting ' + Math.ceil(delay / 1000) + 's before retry ' + (attempt + 1));
     }
   };
@@ -492,35 +507,176 @@ function parseOffer(html: string, url: string): ScrapedProductData | null {
   };
 }
 
-async function scrape(context: ScriptContext, read = transport(), emit = (row: unknown) => console.log(JSON.stringify(row))) {
+// Listing IDs can differ from the supplier's SKU. Only a detail page can
+// establish identity and price. Return URLs in document order, nothing else.
+function listingHints(html: string, index: ReturnType<typeof catalogIndex>): string[] {
+  const $ = cheerio.load(html);
+  const hints = new Map<string, string | null>();
+  $('.itemInfo').each((_, node) => {
+    const card = $(node);
+    const title = card.find('.title a[data-artid][href]');
+    const trademark = card.find('.trademark');
+    if (title.length !== 1 || trademark.length !== 1) return;
+    const href = title.attr('href') || '';
+    const url = href.startsWith('/sv/articles/') ? BASE + href : href;
+    if (!PRODUCT.test(url)) return;
+    const brands = index.brands.get(brandKey(trademark.text()));
+    const sku = skuKey(title.attr('data-artid') || '');
+    if (brands?.size !== 1 || !sku) return;
+    const ids = index.skus.get([...brands][0] + ':' + sku);
+    if (ids?.size !== 1) return;
+    const id = [...ids][0];
+    const expected = index.expected.get(url);
+    if (expected && !expected.has(id)) return;
+    // Two different matches for one URL may denote different variants.
+    if (hints.has(url) && hints.get(url) !== id) hints.set(url, null);
+    else hints.set(url, id);
+  });
+  return [...hints.keys()].filter(url => hints.get(url) !== null);
+}
+
+function isBrandPage(url: string): boolean {
+  return /^https:\/\/www\.ljusbutik\.se\/sv\/trademarks\/[a-z0-9]+(?:-[a-z0-9]+)*$/.test(url);
+}
+
+function brandPages(xml: string, index: ReturnType<typeof catalogIndex>): string[] {
+  const parser = new XMLParser({processEntities: false, parseTagValue: false});
+  const nodes = parser.parse(xml)?.urlset?.url;
+  const pages = new Set<string>();
+  for (const node of Array.isArray(nodes) ? nodes : [nodes]) {
+    const url = node?.loc;
+    if (typeof url !== 'string' || !isBrandPage(url)) continue;
+    const slug = url.slice(url.lastIndexOf('/') + 1);
+    if (index.brands.get(brandKey(slug))?.size === 1) pages.add(url);
+  }
+  return [...pages];
+}
+
+const HOUR = 3600000;
+const DAY = 24 * HOUR;
+const DAILY_LEVELS = [50, 100, 200, 300, 400];
+const BRAND_MAP = BASE + '/sv/sitemap-trademarks.xml';
+interface PaceState {
+  version: 1;
+  target?: number;
+  cleanSince?: number;
+  cleanRuns?: number;
+  slowUntil?: number;
+  usage?: Array<{at: number; count: number}>;
+  hints?: string[];
+  brands?: string[];
+  brandCursor?: number;
+  nextPages?: Record<string, string>;
+  fallback?: string[];
+  sitemapSize?: number;
+  cachedAt?: number;
+}
+
+function pacingPlan(state: PaceState, now: number) {
+  if (state?.version !== 1 || !DAILY_LEVELS.includes(state.target ?? 100)) throw new Error('Invalid Ljusbutik pacing state');
+  const usage = (state.usage || []).filter(r => r.at > now - DAY);
+  const recent = usage.reduce((n,r) => n + r.count, 0);
+  let target = state.target ?? 100;
+  let cleanSince = state.cleanSince ?? now, cleanRuns = state.cleanRuns ?? 0;
+  if (cleanRuns >= 18 && now - cleanSince >= DAY && target < 400) {
+    target = DAILY_LEVELS[DAILY_LEVELS.indexOf(target) + 1];
+    cleanSince = now;
+    cleanRuns = 0;
+  }
+  const slots = Math.max(0, Math.min(Math.ceil(target / 20), target - recent));
+  return {usage, target, cleanRuns, cleanSince, slots};
+}
+
+function isListing(url: string) {
+  const match = url.match(/^([^?]+)(?:\?page=([1-9]\d{0,3}))?$/);
+  return !!match && isBrandPage(match[1]);
+}
+function nextListing(html: string, url: string): string | undefined {
+  const href = cheerio.load(html)('link[rel="next"][href]').first().attr('href');
+  if (!href) return;
+  const expected = url.split('?')[0] + '?page=' + (Number(new URL(url).searchParams.get('page') || 1) + 1);
+  if (isListing(expected) && new URL(href, url).href === expected) return expected;
+}
+
+async function scrape(context: ScriptContext, input?: (url: string) => Promise<string>,
+    emit = (row: unknown) => console.log(JSON.stringify(row)), clock = Date.now) {
   const plan = context.ljusbutikCatalog;
   const preview = context.isTestRun || context.isValidation;
   if (plan?.version !== 1 || !plan.urlChecks || !plan.ownProducts?.length || !plan.brands?.length ||
-      !Array.isArray(plan.known) || !Array.isArray(plan.seen)) {
+      !Array.isArray(plan.known) || !Array.isArray(plan.seen) || !plan.pacing) {
     throw new Error('Complete Ljusbutik catalog required');
   }
+  const now = clock();
+  if (plan.blockedUntil && !(Date.parse(plan.blockedUntil) <= now)) throw new Error('Ljusbutik cooldown is still active');
+  const state = plan.pacing;
   const index = catalogIndex(plan);
-  // The catalog RPC orders known URLs by the oldest check/verification first.
-  // Reserve discovery space as the number of matches grows.
+  const pace = pacingPlan(state, now);
+  const {usage} = pace;
+  let {target, cleanRuns, cleanSince} = pace;
   const budget = preview ? 5 : PAGE_BUDGET;
-  const known = [...index.expected.keys()].slice(0, preview ? budget : budget - 4);
-  const newLimit = Math.min(DISCOVERY_BUDGET, budget - known.length);
+  const oldest = [...index.expected.keys()];
+  const overdue = plan.known.filter(x => !x.verifiedAt || Date.parse(x.verifiedAt) < now - 36 * HOUR).length;
+  // Split routine refreshes over about 20 runs. Give older prices extra
+  // capacity before the 72h cutoff, while reserving a few discovery slots.
+  const refresh = Math.max(Math.ceil(oldest.length / 20), overdue);
+  const known = oldest.slice(0, preview ? budget : Math.min(budget - Math.min(4, pace.slots), refresh));
+  const newLimit = Math.min(pace.slots, budget - known.length);
   const emitted = new Set<string>();
   const summary = {
-    knownTotal: index.expected.size, knownPlanned: known.length, knownMatched: 0,
-    sitemap: 0, discoveryPlanned: 0, discoveryMatched: 0, checked: 0, failed: 0,
-    planned: known.length, prices: 0
+    status: 'running', target, knownTotal: oldest.length, knownPlanned: known.length, knownMatched: 0,
+    sitemap: state.sitemapSize || 0, discoveryPlanned: 0, discoveryMatched: 0, discoveryAttempted: 0,
+    checked: 0, failed: 0, planned: known.length, prices: 0, cardHints: 0, hintVisits: 0,
+    pressure: 0, brand: '', retries: 0
   };
-  let consecutiveErrors = 0;
-  let stage = 'known products';
+  let slowUntil = state.slowUntil || 0, blocked = 0;
+  let problem = '', stage = 'known products', consecutiveErrors = 0;
   const checks: string[] = [];
-  const flush = () => {
+  const seen = new Set(plan.seen.map(row => row.url));
+  const hints = new Set((state.hints || []).filter(url => PRODUCT.test(url) && !seen.has(url) && !index.expected.has(url)));
+  function checkpoint() {
+    if (preview) return;
+    const at = clock();
+    const progress = {
+      ...state, target, cleanRuns, cleanSince, slowUntil, report: {...summary},
+      hints: [...hints].slice(0, 2000),
+      usage: summary.discoveryAttempted ? [...usage, {at, count: summary.discoveryAttempted}] : usage
+    };
+    emit({type: 'ljusbutik_checkpoint', progress, blockedUntil: blocked ? new Date(blocked).toISOString() : null});
+  }
+  function pressure(status: number, after: number, exhausted: boolean) {
+    const at = clock();
+    if (!summary.pressure) target = status === 429 || status === 403 || status === 401
+      ? 50 : DAILY_LEVELS[Math.max(0, DAILY_LEVELS.indexOf(target) - 1)];
+    summary.pressure++;
+    cleanRuns = 0;
+    cleanSince = at;
+    slowUntil = at + DAY;
+    const denied = status === 401 || status === 403;
+    if (denied || status === 429 || after > MAX_WAIT || exhausted) {
+      // A server-directed pause survives both the job and a worker restart.
+      const pause = Math.max(denied ? DAY : status === 429 ? 6 * HOUR : 2 * HOUR, after);
+      blocked = Math.max(blocked, Math.min(253402300799000, at + pause));
+      checkpoint();
+    }
+    if (blocked) throw new StopRun('HTTP ' + status + ', paused until ' + new Date(blocked).toISOString());
+    summary.retries++;
+  }
+  const read = input || transport(fetch, sleep, clock, pressure, slowUntil > now ? REQUEST_GAP * 2 : REQUEST_GAP);
+  function collectHints(html: string) {
+    for (const url of listingHints(html, index)) {
+      if (hints.size >= 2000) break;
+      if (index.expected.has(url) || seen.has(url) || hints.has(url)) continue;
+      hints.add(url);
+      summary.cardHints++;
+    }
+  }
+  function flush() {
     if (checks.length && !preview) emit({type: 'ljusbutik_url_checks', urls: checks.splice(0)});
-  };
+  }
   async function visit(url: string, priority: boolean) {
+    if (!priority) summary.discoveryAttempted++;
     try {
       const html = await read(url);
-      if (/<title>[^<]*(?:just a moment|access denied|captcha)/i.test(html)) throw new StopRun('Access denied at ' + url);
       const row = parseOffer(html, url);
       const id = row && productPassesFilters(row, context) ? index.match(row) : null;
       if (id && row && !emitted.has(id)) {
@@ -534,6 +690,9 @@ async function scrape(context: ScriptContext, read = transport(), emit = (row: u
       }
       checks.push(url);
       if (checks.length >= 5) flush();
+      seen.add(url);
+      hints.delete(url);
+      collectHints(html);
       summary.checked++;
       consecutiveErrors = 0;
     } catch (error) {
@@ -545,33 +704,75 @@ async function scrape(context: ScriptContext, read = transport(), emit = (row: u
     logProgress('Processed ' + (summary.checked + summary.failed) + '/' + summary.planned + ' products', 2);
   }
 
-  let problem = '';
   try {
-    logProgress('Refreshing ' + known.length + ' known products first; sequential requests', 1);
+    logProgress('Verifying ' + known.length + ' prior offers, up to ' + newLimit +
+      ' discoveries. Rolling 24h target ' + target + ', minimum gap ' + (slowUntil > now ? 12 : 6) + 's', 1);
     for (const url of known) await visit(url, true);
     flush();
-    if (newLimit) {
+    if (newLimit && !blocked) {
       stage = 'sitemap';
-      const links = await sitemapProducts(read);
-      summary.sitemap = links.length;
-      const discovery = discoveryQueue(links, plan, index, newLimit);
+      // Read the large sitemaps once per day, not at every hourly refresh.
+      if (!state.cachedAt || state.cachedAt <= now - DAY || !state.fallback?.length || !state.brands?.length) {
+        const links = await sitemapProducts(read);
+        summary.sitemap = state.sitemapSize = links.length;
+        state.fallback = discoveryQueue(links, plan, index, 600);
+        state.brands = brandPages(await read(BRAND_MAP), index);
+        if (!state.brands.length) throw new Error('No matching brands in trademark sitemap');
+        state.cachedAt = now;
+      }
+      stage = 'brand listing';
+      const cursor = (state.brandCursor || 0) % state.brands.length;
+      const brand = state.brands[cursor];
+      if (!isBrandPage(brand)) throw new StopRun('Invalid brand page');
+      const pages = state.nextPages ||= {};
+      const candidate = pages[brand] || brand;
+      const page = isListing(candidate) && candidate.split('?')[0] === brand ? candidate : brand;
+      summary.brand = page;
+      const listing = await read(page);
+      collectHints(listing);
+      const next = nextListing(listing, page);
+      if (next) pages[brand] = next;
+      else delete pages[brand];
+      state.brandCursor = (cursor + 1) % state.brands.length;
+
+      stage = 'discovery';
+      // Reserve a small share for EAN-only matches outside the title/SKU hints.
+      const candidates = state.fallback.filter(url => PRODUCT.test(url) && !seen.has(url) && !index.expected.has(url));
+      const priority = [...hints].slice(0, newLimit - Math.floor(newLimit / 10));
+      const discovery = [...new Set([...priority, ...candidates, ...hints])].slice(0,newLimit);
       summary.discoveryPlanned = discovery.length;
       summary.planned += discovery.length;
-      logProgress('Sitemap lists ' + links.length + ' articles. Checking ' + discovery.length + ' discovery pages', 2);
-      stage = 'discovery';
-      for (const url of discovery) await visit(url, false);
+      logProgress('Brand listing ' + page + ' and related cards. ' + hints.size + ' candidates, ' +
+        discovery.length + ' new pages planned', 2);
+      for (const url of discovery) {
+        if (blocked) break;
+        if (hints.has(url)) summary.hintVisits++;
+        await visit(url, false);
+      }
+      // A broken link must not hold the next run at the front of the queue.
+      for (const url of discovery) if (hints.delete(url) && !seen.has(url)) hints.add(url);
+      state.fallback = candidates.filter(url => !discovery.includes(url));
     }
   } catch (error) {
     problem = stage + ': ' + (error instanceof Error ? error.message : String(error));
-  } finally {
-    flush();
-    logProgress('LJUSBUTIK_COVERAGE ' + JSON.stringify(summary));
   }
-  if (problem || !summary.prices || summary.checked < MIN_COVERAGE * summary.planned ||
-      summary.knownMatched < MIN_COVERAGE * summary.knownPlanned) {
+  flush();
+  if (!problem && blocked) problem = 'Server pressure, further requests deferred until ' + new Date(blocked).toISOString();
+  const incomplete = problem || !summary.checked || summary.checked < MIN_COVERAGE * summary.planned ||
+    summary.knownMatched < MIN_COVERAGE * summary.knownPlanned;
+  summary.status = incomplete ? 'failed' : 'completed';
+  if (incomplete || summary.failed || summary.pressure) {
+    cleanSince = clock();
+    cleanRuns = 0;
+  } else {
+    cleanRuns++;
+  }
+  checkpoint();
+  logProgress('LJUSBUTIK_COVERAGE ' + JSON.stringify(summary));
+  if (incomplete) {
     throw new Error('Ljusbutik incomplete: ' + summary.knownMatched + '/' + known.length +
       ' known prices, ' + summary.checked + '/' + summary.planned + ' planned pages checked' +
-      (problem ? '. ' + problem : '. Minimum 90% coverage and one verified price required.'));
+      (problem ? '. ' + problem : '. Minimum 90% coverage and one checked page required.'));
   }
   return summary;
 }

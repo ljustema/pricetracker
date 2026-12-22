@@ -298,8 +298,8 @@ export default function ScrapersPage() {
                     <td className="whitespace-nowrap px-3 py-4">
                       <div className="text-sm text-gray-900">
                         {scraper.schedule.frequency.charAt(0).toUpperCase() +
-                          scraper.schedule.frequency.slice(1)}{" "}
-                        {scraper.schedule.time}
+                          scraper.schedule.frequency.slice(1)}
+                        {scraper.schedule.frequency !== 'hourly' && scraper.schedule.time && ` ${scraper.schedule.time}`}
                       </div>
                     </td>
                     <td className="whitespace-nowrap px-3 py-4">

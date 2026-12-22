@@ -791,9 +791,13 @@ async function fetchAndProcessJob() {
 
                     try {
                         const product = JSON.parse(line);
-                        if (product?.type === 'lampan_url_checks' || product?.type === 'ljusbutik_url_checks') {
+                        if (product?.type === 'lampan_url_checks' || product?.type === 'ljusbutik_url_checks' ||
+                            product?.type === 'ljusbutik_checkpoint') {
                             try {
-                                if (product.type === 'ljusbutik_url_checks') {
+                                if (product.type === 'ljusbutik_checkpoint') {
+                                    if (!ljusbutik) throw new Error('Unexpected Ljusbutik checkpoint');
+                                    await ljusbutik.recordCheckpoint(product);
+                                } else if (product.type === 'ljusbutik_url_checks') {
                                     if (!ljusbutik) throw new Error('Unexpected Ljusbutik URL check event');
                                     await ljusbutik.recordChecks(product);
                                 } else {
@@ -1265,8 +1269,13 @@ async function fetchAndProcessJob() {
                 // Decide after the last price batch, even when the scraper exits
                 // with a coverage error. The explicit message is more useful than
                 // a generic exit code or a count of stderr lines.
+                if (ljusbutik && !ljusbutik.preview && scraper.script_metadata?.adaptive_pacing === true &&
+                    code === 0 && productCount > 0 && !ljusbutik.discoveryComplete) {
+                    scriptErrors.push('Missing Ljusbutik checkpoint or incomplete URL checks');
+                }
+                const emptyLjusbutik = ljusbutik && !ljusbutik.preview && !productCount && !ljusbutik.discoveryComplete;
                 if ((code === 0 && legacyCoverageError) ||
-                    (ljusbutik && (code !== 0 || scriptErrors.length || (!ljusbutik.preview && !productCount)))) {
+                    (ljusbutik && (code !== 0 || scriptErrors.length || emptyLjusbutik))) {
                     finalStatus = 'failed';
                     errorMessage = legacyCoverageError || lastExplicitError || scriptErrors[0] || (code !== 0
                         ? `Ljusbutik script exited unexpectedly (code ${code})` : 'Ljusbutik returned no products');

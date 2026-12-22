@@ -5,7 +5,7 @@ const path = require('node:path');
 const ts = require('typescript');
 const source = fs.readFileSync(path.join(__dirname, '../scrapers/stockholms-ljusbutik.ts'), 'utf8');
 const lib = {};
-const compiled = ts.transpileModule(source + '\nexport {transport, scrape, catalogIndex, parseOffer, discoveryQueue};', {
+const compiled = ts.transpileModule(source + '\nexport {transport, scrape, catalogIndex, parseOffer, discoveryQueue, listingHints, isBrandPage, brandPages, nextListing, pacingPlan};', {
   compilerOptions: {module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020, esModuleInterop: true}
 });
 new Function('exports', 'require', 'module', 'console', compiled.outputText)(lib,require,{}, {error(){}});
@@ -20,7 +20,7 @@ const html = (n,price='123.00',extra='') => '<div itemtype="http://schema.org/Pr
   '<table><tr><td>Varumärke</td><td>Bränd</td></tr><tr><td>EAN-kod</td><td>'+(7319503057300+n)+'</td></tr>' +
   '<tr><td>Leverantörens artikelnummer</td><td>S-'+n+'</td></tr></table>'+ extra +'</div>';
 const plan = () => ({
-  version:1, urlChecks:true, seen:[], brands:[{id:'brand',name:'Brand',aliases:['Bränd']}],
+  version:1, pacing:{version:1,target:400}, urlChecks:true, seen:[], brands:[{id:'brand',name:'Brand',aliases:['Bränd']}],
   ownProducts:Array.from({length:50},(_,i)=>({id:String(i),brandId:'brand',sku:'S'+i,ean:String(7319503057300+i)})),
   known:Array.from({length:13},(_,i)=>({url:product(i),productId:String(i)})),
 });
@@ -31,7 +31,7 @@ test('single request queue respects server cooldown, timeout backoff and request
   const read=lib.transport(async()=>results.shift(),async ms=>waits.push(ms));
   assert.equal(await read(xml),'body');
   assert.equal(await read(product(1)),'body');
-  assert.deepEqual(waits,[15000,6000,95000]);
+  assert.deepEqual(waits,[15000,12000,95000]);
   const later=new Date(105000).toUTCString();
   const replies=[response(429,later),response(200)];
   await lib.transport(async()=>replies.shift(),async ms=>assert.equal(ms,95000),()=>10000)(xml);
@@ -55,6 +55,8 @@ test('known prices first, rotating discovery, safe URL checks and no duplicate o
   const result=await lib.scrape({ljusbutikCatalog:p},async u=>{
     requests.push(u);
     if(u===base+'/sitemap.xml')return site;
+    if(u.endsWith('trademarks.xml'))return list([base+'/sv/trademarks/brand']);
+    if(u.endsWith('trademarks/brand'))return '<html></html>';
     if(u===xml)return list([...links,links[42],'https://other.invalid/']);
     return html(links.indexOf(u));
   },row=>output.push(row));
@@ -62,7 +64,7 @@ test('known prices first, rotating discovery, safe URL checks and no duplicate o
   assert.equal(result.knownMatched,13);
   assert.equal(result.discoveryMatched,20);
   assert.equal(requests.includes(product(13)),false);
-  assert.equal(new Set(requests).size,35);
+  assert.equal(new Set(requests).size,37);
   const checks=output.filter(x=>x.urls).flatMap(x=>x.urls);
   assert.equal(checks.length,33);
   assert.equal(output.filter(x=>x.competitor_price===123).length,33);
@@ -77,6 +79,8 @@ test('incomplete run retains genuine rows and fails, including on an empty sitem
   },r=>rows.push(r)),/13\/13 known prices.*Missing product links/);
   assert.equal(rows.filter(r=>r.ean).length,13);
   await assert.rejects(lib.scrape({ljusbutikCatalog:p},async u=>{
+    if(u.endsWith('trademarks.xml'))return list([base+'/sv/trademarks/brand']);
+    if(u.endsWith('trademarks/brand'))return '<html></html>';
     if(u===xml)return list([product(14)]);
     if(u.endsWith('.xml'))return site;
     const n=p.known.findIndex(a=>a.url===u);
@@ -97,4 +101,126 @@ test('no inherited variant prices, stale IDs, guesses from article numbers or cr
   assert.throws(()=>lib.parseOffer(html(1,'0'),url),/price/);
   assert.throws(()=>lib.parseOffer(html(1)+html(2),url),/ambiguous/);
   assert.throws(()=>lib.parseOffer(html(1),product(2)),/variant/);
+});
+
+test('brand and related product cards suggest only unique catalog URLs, never offers',()=>{
+  const p=plan();
+  p.brands[0].aliases.push('Glöd & Ljus');
+  p.ownProducts.push({id:'other',brandId:'brand',sku:'S-26',ean:null});
+  const index=lib.catalogIndex(p);
+  const card=(url,sku='S-24',brand='Glöd &amp; Ljus')=>
+    '<div class="itemInfo"><div class="trademark"><a>'+brand+'</a></div>'+
+    '<div class="title"><a data-artid="'+sku+'" href="'+url+'">Lampa</a></div>'+
+    '<div class="priceWrap"><span class="discount">1 kr</span></div></div>';
+  const relative=new URL(product(24)).pathname;
+  const cards='<div data-impressionlist="Varumärke">'+card(relative)+card(product(24))+
+    card(product(25),'s 25','Bränd')+card(product(26),'S-26')+card(product(27),'S-999')+
+    card(product(28),'S-28','Brand Outlet')+card(product(29),'-')+card(product(1),'S-2')+
+    card(product(30),'S30')+card(product(30),'S31')+card(product(30),'S30')+
+    card('https://other.invalid'+relative)+card('//other.invalid'+relative)+
+    card(base+'/sv/articles/../'+relative)+card(product(32)+'?variant=1')+card(product(33)+'#x')+
+    '<a data-artid="S34" href="'+product(34)+'">Outside card</a></div>';
+  assert.deepEqual(lib.listingHints(cards,index),[product(24),product(25)]);
+  assert.deepEqual(lib.listingHints('<div data-impressionlist="Relaterade produkter">'+
+    card(product(35),'S-35')+'</div>',index),[product(35)]);
+  p.brands.push({id:'b',name:'Glöd Ljus',aliases:[]});
+  assert.deepEqual(lib.listingHints(card(relative),lib.catalogIndex(p)),[]);
+});
+test('trademark sitemap accepts unique exact aliases and canonical local URLs only',()=>{
+  const p=plan();
+  p.brands[0].aliases.push('Glöd & Ljus');
+  const root=base+'/sv/trademarks/', alias=root+'glod-ljus';
+  const invalid=[root,root+'brand/sub',root+'../brand',root+'%62rand',root+'brand?x=1',
+    root+'brand#x',product(1),alias.replace('https:','http:'),alias.replace('.se/','.se.evil/'),
+    alias.replace('www.','user@www.')];
+  assert.ok(lib.isBrandPage(alias));
+  for(const url of invalid)assert.equal(lib.isBrandPage(url),false,url);
+  const index=lib.catalogIndex(p);
+  assert.deepEqual(lib.brandPages(list([alias,alias,root+'brand',root+'brand-home',...invalid]),index),
+    [alias,root+'brand']);
+  assert.deepEqual(lib.brandPages(list([alias]),index),[alias]);
+  assert.deepEqual(lib.brandPages(site,index),[]);
+  p.brands.push({id:'b',name:'Glöd Ljus',aliases:[]});
+  assert.deepEqual(lib.brandPages(list([alias]),lib.catalogIndex(p)),[]);
+});
+
+test('the 24-hour rolling cap increases only after sustained clean runs and never exceeds 400',()=>{
+  const now=Date.now(), day=86400000;
+  const recent={at:now-60000,count:97};
+  const state={version:1,usage:[recent,{at:now-day,count:3}],cleanSince:now-day,cleanRuns:17};
+  assert.equal(lib.pacingPlan(state,now).slots,3);
+  assert.equal(lib.pacingPlan({...state,usage:[recent,{at:now-10,count:3}]},now).slots,0);
+  assert.equal(lib.pacingPlan({...state,cleanRuns:20,cleanSince:now-day+1},now).target,100);
+  for (const [target,next] of [[50,100],[100,200],[200,300],[300,400],[400,400]]) {
+    const nextPlan=lib.pacingPlan({...state,usage:[],cleanRuns:18,target},now);
+    assert.equal(nextPlan.target,next);
+    assert.equal(nextPlan.slots,next/20);
+  }
+  assert.throws(()=>lib.pacingPlan({...state,target:500},now),/Invalid/);
+});
+
+test('each brand follows only its own next page. Confirmed hints survive without writing listing prices',async()=>{
+  const p=plan(), output=[],requests=[];
+  const now=Date.now(), brand=base+'/sv/trademarks/brand';
+  p.known=p.known.map(x=>({...x,verifiedAt:new Date(now-300000).toISOString()}));
+  p.pacing={version:1, hints:[product(28)],cachedAt:now,brands:[brand],fallback:[13,14,15,16,17,18,19,20].map(product)};
+  const card=n=>'<div class="itemInfo"><div class="trademark">Brand</div><div class="title"><a href="'+product(n)+'" data-artid="S-'+n+'">item</a></div><span class="price">1 kr</span></div>';
+  const loader=async u=>{
+    requests.push(u);
+    if(u===brand)return '<link rel="next" href="?page=2">'+[35,36,37,38,39].map(card).join('');
+    const n=Number(u.split('-').pop());
+    return html(n,'145.00',n===0?card(22):'');
+  };
+  const out=await lib.scrape({ljusbutikCatalog:p},loader,x=>output.push(x),()=>now);
+  assert.equal(out.knownPlanned,1);
+  assert.deepEqual(requests,[product(0),brand,product(28),product(22),product(35),product(36),product(37)]);
+  const saved=output.at(-1);
+  assert.equal(saved.type,'ljusbutik_checkpoint');
+  assert.equal(saved.progress.nextPages[brand],brand+'?page=2');
+  assert.deepEqual(saved.progress.hints,[product(38),product(39)]);
+  assert.deepEqual(saved.progress.usage,[{at:now,count:5}]);
+  assert.equal(saved.progress.report.status,'completed');
+  assert.equal(saved.progress.report.hintVisits,5);
+  assert.equal(output.filter(x=>x.competitor_price===145).length,6);
+  assert.equal(lib.nextListing('<link rel="next" href="https://other.invalid/?page=2">',brand),undefined);
+  assert.equal(lib.nextListing('<link rel="next" href="?page=100">',brand),undefined);
+  assert.equal(lib.nextListing('<link rel="next" href="?page=3">',brand+'?page=2'),brand+'?page=3');
+});
+test('adaptive runs persist 429 and server-directed cooldowns and cannot restart early',async()=>{
+  const original=global.fetch;
+  try {
+    const now=Date.now();
+    for(const [code,after,hours] of [[429,'120',6],[429,'28800',8],[403,null,24],[503,'36000',10]]){
+      const p=plan(),out=[];
+      let calls=0;
+      global.fetch=async()=>{calls++;return response(code,after)};
+      p.pacing={version:1,target:300,cleanRuns:12,cleanSince:now-30000};
+      await assert.rejects(lib.scrape({ljusbutikCatalog:p},undefined,x=>out.push(x),()=>now),new RegExp('HTTP '+code));
+      assert.equal(calls,1);
+      const last=out.at(-1);
+      assert.equal(last.progress.report.status,'failed');
+      assert.equal(last.progress.cleanRuns,0);
+      assert.equal(last.progress.target,code===503?200:50);
+      assert.equal(last.progress.slowUntil,now+86400000);
+      assert.equal(last.blockedUntil,new Date(now+hours*3600000).toISOString());
+      await assert.rejects(lib.scrape({ljusbutikCatalog:{...p,blockedUntil:last.blockedUntil}},undefined,()=>{},()=>now),/cooldown/);
+      assert.equal(calls,1);
+    }
+  }finally{global.fetch=original}
+});
+test('a large backlog gives older prices priority and allows continued discovery',async()=>{
+  const p=plan(),requests=[],output=[];
+  p.pacing={version:1,target:400};
+  p.known=Array.from({length:40},(_,i)=>({productId:String(i),url:product(i)}));
+  const stats=await lib.scrape({ljusbutikCatalog:p},async u=>{
+    requests.push(u);
+    if(u===xml)return list([40,41,42,43,44].map(product));
+    if(u===base+'/sitemap.xml')return site;
+    if(u.endsWith('trademarks.xml'))return list([base+'/sv/trademarks/brand']);
+    if(u.endsWith('trademarks/brand'))return '<html></html>';
+    return html(Number(u.split('-').pop()));
+  },x=>output.push(x));
+  assert.equal(stats.knownMatched,34);
+  assert.equal(stats.discoveryMatched,4);
+  assert.equal(stats.checked,38);
 });

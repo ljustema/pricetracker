@@ -61,10 +61,84 @@ test('validates every URL before upsert and deduplicates within and across batch
     last_checked_at: new Date(rows[0].last_checked_at).toISOString() });
 });
 
+const adaptiveScraper = { ...scraper, script_metadata: { ...scraper.script_metadata, adaptive_pacing: true } };
+const checkpoint = (checked = 1, status = 'completed', blockedUntil = null) => ({
+  type: 'ljusbutik_checkpoint', progress: { queue: [url], report: { status, checked } }, blockedUntil,
+});
+function stateTable() {
+  const state = {
+    row: { progress: { queue: [url] }, blocked_until: null, updated_at: '2026-01-15T07:36:39.518659+00:00' },
+    writes: [],
+    rpc: async () => ({ data: catalog }),
+    from(table) {
+      assert.equal(table, 'ljusbutik_collection_state');
+      const filters = {};
+      let payload;
+      return {
+        select() { return this; },
+        eq(field, value) { filters[field] = value; return this; },
+        update(values) { payload = values; return this; },
+        async single() {
+          assert.equal(filters.scraper_id, job.scraper_id);
+          if (!payload) return { data: state.row };
+          if (filters.updated_at !== state.row.updated_at) return { error: { message: 'no matching row' } };
+          assert.deepEqual(Object.keys(payload).sort(), ['blocked_until', 'progress', 'updated_at']);
+          assert.ok(Date.parse(payload.updated_at) > Date.parse(filters.updated_at));
+          state.writes.push(payload);
+          state.row = { ...payload };
+          return { data: { updated_at: state.row.updated_at } };
+        },
+      };
+    },
+  };
+  return state;
+}
+
+test('adaptive runs require scoped state and respect an existing cooldown before loading catalog or launching', async () => {
+  const db = stateTable();
+  const row = db.row;
+  const future = new Date(Date.now() + 3600000).toISOString();
+  db.rpc = assert.fail;
+  for (const bad of [null, { ...row, progress: [] }, { ...row, updated_at: null },
+    { ...row, blocked_until: '2026-02-30T12:00:00Z' }]) {
+    db.row = bad;
+    await assert.rejects(loadLjusbutikPlan(job, adaptiveScraper, db), /invalid state/);
+  }
+  db.row = { ...row, blocked_until: future };
+  for (const is_test_run of [false, true]) {
+    await assert.rejects(loadLjusbutikPlan({ ...job, is_test_run }, adaptiveScraper, db), /paused until/);
+  }
+  assert.equal(db.writes.length, 0);
+});
+
+test('checkpoint writes reject stale versions, validate payloads and retain opaque progress', async () => {
+  const db = stateTable();
+  db.row.blocked_until = '2020-12-01T10:00:00+01:00';
+  const run = await loadLjusbutikPlan(job, adaptiveScraper, db);
+  assert.deepEqual(run.catalog.pacing, db.row.progress);
+  assert.equal(run.catalog.blockedUntil, db.row.blocked_until);
+  const stale = await loadLjusbutikPlan(job, adaptiveScraper, db);
+  for (const progress of [null, 2, [], { queue: 'Å'.repeat(524288) }]) {
+    await assert.rejects(run.recordCheckpoint({ ...checkpoint(), progress }), /Invalid/);
+  }
+  for (const blockedUntil of [1, 'soon', '2026-11-02', '2026-11-12T10:00:00', undefined]) {
+    await assert.rejects(run.recordCheckpoint({ ...checkpoint(), blockedUntil }), /Invalid/);
+  }
+  assert.equal(db.writes.length, 0);
+  const cooldown = new Date(Date.now() + 7200000).toISOString();
+  await run.recordCheckpoint({ ...checkpoint(1, 'stopped', cooldown), scraper_id: 'forged' });
+  const last = checkpoint(2, 'stopped', cooldown);
+  await run.recordCheckpoint(last);
+  await assert.rejects(stale.recordCheckpoint(checkpoint()), /no matching row/);
+  assert.equal(db.row.blocked_until, cooldown);
+  assert.deepEqual(db.row.progress, last.progress);
+  assert.equal(db.writes.length, 2);
+});
+
 // Run the actual compiled worker once with in-memory Supabase, process,
 // compiler and filesystem doubles. No external processes or network access.
 async function runWorker({ stdout = [product], stderr = '', code = 0, preview = false, eventError = null,
-  urlOverride = scraper.url, plan = 'ljusbutik_v1' } = {}) {
+  urlOverride = scraper.url, plan = 'ljusbutik_v1', pacing = null } = {}) {
   const file = require.resolve('../dist/index');
   const local = createRequire(file);
   const prices = [], visits = [];
@@ -77,10 +151,12 @@ async function runWorker({ stdout = [product], stderr = '', code = 0, preview = 
       throw new Error('Unexpected RPC: ' + fn);
     },
     from(table) {
+      if (table === 'ljusbutik_collection_state') return pacing.from(table);
       return {
         select() { return this; }, limit() { return {}; }, eq() { return this; },
         async single() { return { data: table === 'scrapers'
-          ? { ...scraper, url: urlOverride, script_metadata: { catalog_plan: plan } } : { progress_messages: [] } }; },
+          ? { ...scraper, url: urlOverride, script_metadata: { catalog_plan: plan, adaptive_pacing: !!pacing } }
+          : { progress_messages: [] } }; },
         update(values) {
           if (values.completed_at) resolve({ ...values, context, prices, visits });
           return this;
@@ -134,6 +210,46 @@ async function runWorker({ stdout = [product], stderr = '', code = 0, preview = 
   });
   return promise;
 }
+
+test('adaptive discovery accepts zero matches only with saved checks and a completed checkpoint', async () => {
+  const pacing = stateTable();
+  const event = { ...product, ...checkpoint(), scraper_id: 'wrong' };
+  const ok = await runWorker({ stdout: [checks(url), event], pacing });
+  assert.equal(ok.status, 'completed');
+  assert.equal(ok.product_count, 0);
+  assert.equal(ok.prices.length, 0);
+  assert.equal(ok.visits.length, 1);
+  assert.deepEqual(ok.context.ljusbutikCatalog.pacing, { queue: [url] });
+  assert.equal(ok.context.ljusbutikCatalog.blockedUntil, null);
+  assert.equal(pacing.writes.length, 1);
+  for (const stdout of [[event], [checks(url)], [checks(url), checkpoint(0)], [checks(url), checkpoint(2)],
+    [checks(url), event, checkpoint(1, 'failed')]]) {
+    const bad = await runWorker({ stdout, pacing: stateTable() });
+    assert.equal(bad.status, 'failed');
+    assert.match(bad.error_message, /no products/);
+  }
+  const noState = await runWorker({stdout: [product, checks(url)], pacing: stateTable()});
+  assert.equal(noState.status, 'failed');
+  assert.match(noState.error_message, /Missing Ljusbutik checkpoint/);
+  const success = await runWorker({stdout: [product, checks(url), checkpoint()], pacing: stateTable()});
+  assert.equal(success.status, 'completed');
+  assert.equal(success.prices.length, 1);
+  const legacy = await runWorker({ stdout: [event, product] });
+  assert.equal(legacy.status, 'failed');
+  assert.match(legacy.error_message, /Unexpected Ljusbutik checkpoint/);
+  assert.equal(legacy.prices.length, 1);
+});
+
+test('adaptive previews never modify the checkpoint, checks or prices', async () => {
+  const pacing = stateTable();
+  const result = await runWorker({ pacing, preview: true, stdout: [checks(url), product, checkpoint()] });
+  assert.equal(result.status, 'completed');
+  assert.equal(pacing.writes.length, 0);
+  assert.equal(result.prices.length + result.visits.length, 0);
+  const validation = await loadLjusbutikPlan({ ...job, is_validation_run: true }, adaptiveScraper, pacing);
+  await validation.recordCheckpoint(checkpoint());
+  assert.equal(pacing.writes.length, 0);
+});
 
 test('coverage failure preserves valid prices and stores one actionable error, regardless of stack length', async () => {
   const problem = 'Only 4/50 known products checked, below 90% coverage';

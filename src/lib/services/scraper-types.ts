@@ -34,7 +34,7 @@ export interface ScraperConfig {
     ean?: string;
   };
   schedule: {
-    frequency: 'daily' | 'weekly' | 'monthly';
+    frequency: 'hourly' | 'daily' | 'weekly' | 'monthly';
     time?: string; // HH:MM format
     day?: number; // Day of week (0-6) or day of month (1-31)
   };

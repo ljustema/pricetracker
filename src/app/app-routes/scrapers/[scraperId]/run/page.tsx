@@ -214,8 +214,8 @@ export default function RunScraperPage() {
           <p className="text-gray-600">
             <span className="font-medium">Schedule:</span>{" "}
             {scraper.schedule.frequency.charAt(0).toUpperCase() +
-              scraper.schedule.frequency.slice(1)}{" "}
-            at {scraper.schedule.time}
+              scraper.schedule.frequency.slice(1)}
+            {scraper.schedule.frequency !== 'hourly' && scraper.schedule.time && ` at ${scraper.schedule.time}`}
           </p>
           <p className="text-gray-600">
             <span className="font-medium">Status:</span>{" "}

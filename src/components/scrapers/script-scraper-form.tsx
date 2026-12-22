@@ -4,8 +4,11 @@ import { useState, useEffect } from "react";
 import { ScraperClientService } from "@/lib/services/scraper-client-service";
 import { UploadIcon, CheckCircleIcon, XCircleIcon } from "lucide-react";
 // Removed unused import: import TestResultsModal from "./test-results-modal";
-import { ValidationProduct } from "@/lib/services/scraper-types";
+import type { ScraperConfig, ValidationProduct } from "@/lib/services/scraper-types";
 import Image from "next/image";
+
+type Frequency = ScraperConfig['schedule']['frequency'];
+type StandardFrequency = Exclude<Frequency, 'hourly'>;
 
 interface ScriptScraperFormProps { // Renamed interface
   competitorId?: string; // Made optional for supplier scrapers
@@ -46,12 +49,9 @@ export default function ScriptScraperForm({ // Renamed component
   const [isSubmitting, setIsSubmitting] = useState(false);
   // Removed isTestApproved state, using isValidationApproved for pre-save check
   const [isValidationApproved, setIsValidationApproved] = useState(false); // New: explicit validation approval
-  const [schedule, setSchedule] = useState<{
-    frequency: 'daily' | 'weekly' | 'monthly';
-    // Removed time property
-  }>({
-    frequency: "daily",
-  });
+  const [savedFrequency, setSavedFrequency] = useState<Frequency>();
+  const [frequency, setFrequency] = useState<StandardFrequency>();
+  const selectedFrequency = frequency ?? savedFrequency ?? 'daily';
   const [filterByActiveBrands, setFilterByActiveBrands] = useState(false);
   const [scrapeOnlyOwnProducts, setScrapeOnlyOwnProducts] = useState(false);
   const [url, setUrl] = useState(initialScript ? "" : ""); // Will be set after validation or from initial data if editing
@@ -101,14 +101,14 @@ export default function ScriptScraperForm({ // Renamed component
     fetchTargetName();
   }, [competitorId, supplierId]);
 
-  // When editing, pre-fill url from initialData (if available)
+  // Hourly is available only to scrapers already scheduled that way.
   useEffect(() => {
     if (isUpdate && scraperId) {
-      // Fetch the current scraper data to get the URL
       fetch(`/api/scrapers/${scraperId}`)
         .then(res => res.json())
         .then(data => {
           if (data.url) setUrl(data.url);
+          setSavedFrequency(data.schedule?.frequency);
         });
     }
   }, [isUpdate, scraperId]);
@@ -232,11 +232,10 @@ export default function ScriptScraperForm({ // Renamed component
 
     try {
       if (isUpdate && scraperId) {
-        // Only send the url if the script is unchanged
         type UpdatePayload = {
           scraper_type: 'python' | 'typescript';
           url: string;
-          schedule: { frequency: 'daily' | 'weekly' | 'monthly' };
+          schedule?: { frequency: StandardFrequency };
           filter_by_active_brands: boolean;
           scrape_only_own_products: boolean;
           python_script?: string;
@@ -245,7 +244,8 @@ export default function ScriptScraperForm({ // Renamed component
         const updatePayload: UpdatePayload = {
           scraper_type: scraperType,
           url: urlToSave,
-          schedule: { frequency: schedule.frequency },
+          // Leave hourly schedules intact, including any extra settings.
+          schedule: frequency && frequency !== savedFrequency ? { frequency } : undefined,
           filter_by_active_brands: filterByActiveBrands,
           scrape_only_own_products: scrapeOnlyOwnProducts,
         };
@@ -278,7 +278,7 @@ export default function ScriptScraperForm({ // Renamed component
           url: urlToSave,
           scraper_type: scraperType,
           scriptContent: scriptContent,
-          schedule: { frequency: schedule.frequency },
+          schedule: { frequency: frequency ?? 'daily' },
           filter_by_active_brands: filterByActiveBrands,
           scrape_only_own_products: scrapeOnlyOwnProducts,
         });
@@ -696,10 +696,12 @@ export default function ScriptScraperForm({ // Renamed component
               </label>
               <select
                 id="schedule.frequency"
-                value={schedule.frequency}
-                onChange={(e) => setSchedule({ ...schedule, frequency: e.target.value as 'daily' | 'weekly' | 'monthly' })}
+                value={selectedFrequency}
+                disabled={isUpdate && !savedFrequency}
+                onChange={(e) => setFrequency(e.target.value === 'hourly' ? undefined : e.target.value as StandardFrequency)}
                 className="mt-1 block w-full rounded-md border border-gray-300 px-3 py-2 shadow-sm focus:border-indigo-500 focus:outline-none focus:ring-indigo-500 sm:text-sm"
               >
+                {savedFrequency === 'hourly' && <option value="hourly">Hourly</option>}
                 <option value="daily">Daily</option>
                 <option value="weekly">Weekly</option>
                 <option value="monthly">Monthly</option>

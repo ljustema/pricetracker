@@ -181,7 +181,8 @@ export default function ScraperList({
                     <div className="mt-1 flex items-center">
                       {getStatusBadge(scraper)}
                       <span className="ml-2 text-xs text-gray-500">
-                        {scraper.schedule.frequency}, {scraper.schedule.time}
+                        {scraper.schedule.frequency}
+                        {scraper.schedule.frequency !== 'hourly' && scraper.schedule.time && `, ${scraper.schedule.time}`}
                       </span>
                       {scraper.last_run && (
                         <span className="ml-2 text-xs text-gray-500">

@@ -90,35 +90,35 @@ npm test
 
 ## Stockholms Ljusbutik · December 22, 2026
 
-The TypeScript worker and the stored scraper use the metadata field
-`catalog_plan: "ljusbutik_v1"`. Deploy the worker first. Publish the script
-and metadata together on the existing scraper after checking its updated_at.
+Apply `20261222093000_ljusbutik_collection_state.sql` and deploy the TypeScript
+worker before updating the stored scraper. Ensure the scraper has a row in
+`ljusbutik_collection_state`. Publish the script, `catalog_plan: "ljusbutik_v1"`,
+`adaptive_pacing: true` and an hourly schedule together after checking updated_at.
+The completion trigger schedules the next run one hour after completion.
+The database and worker both enforce any longer cooldown.
+
 The catalog RPC supplies current Ljustema product identifiers, brand aliases,
-known URLs and previously checked pages. No competitor IDs are hardcoded.
+known URLs and previously checked pages. Each pass refreshes the oldest offers
+first, spreading them over about 20 runs and prioritizing prices over 36 hours
+old. The total budget is 38 detail pages per run. A daily sitemap cache,
+rotating brand pages and related product cards help select new URLs. Only
+matching detail pages with positive SEK prices qualify. Known URLs also require
+the expected product ID. URL checks do not refresh prices. The 72-hour export
+rule remains in effect.
 
-A run refreshes up to 34 known offers in oldest-first order. Up to 20 more
-pages are selected from the public product sitemaps within a total budget
-of 38 article pages. Unseen URLs with a relevant brand or supplier SKU in
-the slug get priority. Discovery rotates using competitor_url_checks and
-reserves space for less predictable names. A URL check never refreshes a
-price. Only a positive SEK offer from an identifiable product page matching
-the active own catalog can enter price processing. A known URL additionally
-requires the expected product ID. Variant selectors do not verify other
-variants. The 72-hour export rule remains in effect.
+Discovery starts at 100 new detail pages per rolling 24 hours, up to 5 per
+pass. After at least 24 hours and 18 clean runs per level the ceiling can
+rise to 200, 300 and then 400. Each request waits at least six seconds after
+the previous response. On server pressure, double the gap for 24 hours and
+reduce the ceiling. HTTP 429 pauses collection for at least six hours and
+401/403 for at least a day. Honor longer Retry-After intervals. The worker
+stores the queue, usage and cooldown separately from price observations.
 
-Each request follows the previous response by at least six seconds. Timeouts
-and transient failures allow at most two retries with increasing delays.
-HTTP 429 waits at least 60 then 120 seconds. Retry-After takes precedence
-if longer. Stop on a requested wait over 180 seconds, persistent 429,
-access denial or three consecutive failing product pages.
+Inspect LJUSBUTIK_COVERAGE in scraper_runs.progress_messages. Require at least
+one checked page, 90% of planned pages checked and 90% of planned known offers
+matched. A discovery-only pass with no matches needs persisted URL checks and
+a completed checkpoint. Verify saved prices against competitor_price_observations
+and the fresh matching export.
 
-The LJUSBUTIK_COVERAGE summary in scraper_runs.progress_messages distinguishes
-planned pages from the whole sitemap. Fewer than 90% of planned pages checked
-or fewer than 90% of planned known offers matched, no prices, an unreadable
-sitemap or a fatal collection error results in a failed run and a descriptive
-operations warning. Valid rows delivered before a failure are still saved.
-For comparison with the daily report check the actual verified_at values
-in competitor_price_observations and the fresh matching export.
-
-Run node --test tests/ljusbutik-recovery.test.cjs from the repository root
-and npm test in src/workers/ts-worker.
+Run `node --test tests/ljusbutik-recovery.test.cjs` from the repository root
+and `npm test` in src/workers/ts-worker.
