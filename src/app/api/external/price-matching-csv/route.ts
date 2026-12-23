@@ -100,11 +100,12 @@ export async function GET(request: NextRequest) {
     const morning = url.searchParams.get('morning');
     const noStore = { 'Cache-Control': 'private, no-store' };
     let approvedDay: string | null = null;
+    let selectionId: string | null = null;
     if (morning !== null) {
       if (morning !== 'status' && morning !== 'required') {
         return NextResponse.json({ error: 'Invalid morning mode' }, { status: 400, headers: noStore });
       }
-      const { data: state, error } = await supabase.rpc('price_matching_morning_status', { p_user_id: userId });
+      const { data: state, error } = await supabase.rpc('price_matching_morning_status_v2', { p_user_id: userId });
       const today = new Intl.DateTimeFormat('sv-SE', {
         timeZone: 'Europe/Stockholm', year: 'numeric', month: '2-digit', day: '2-digit'
       }).format(new Date());
@@ -114,17 +115,20 @@ export async function GET(request: NextRequest) {
       if (morning === 'status') {
         return NextResponse.json(state, { headers: noStore });
       }
-      if (!state.ready) {
+      if (!state.ready || typeof state.selection_id !== 'string' || !state.selection_id.trim()) {
         return NextResponse.json({ error: 'Morning jobs incomplete', retryable: true }, { status: 503, headers: noStore });
       }
+      // Pin the server-selected source runs and catalog across every page.
+      // Never accept a selection from the URL or fall back to manual prices.
       approvedDay = today;
+      selectionId = state.selection_id;
     }
     const competitorId = url.searchParams.get('competitor_id');
     const brandFilter = url.searchParams.get('brand_filter');
     const limit = parseExportLimit(url.searchParams.get('limit'));
     const mode = parseExportMode(url.searchParams.get('mode'));
     const offset = Math.max(parseInt(url.searchParams.get('offset') || '0', 10) || 0, 0);
-    const rpcName = 'get_fresh_price_matching_export';
+    const rpcName = approvedDay ? 'get_morning_price_matching_export' : 'get_fresh_price_matching_export';
 
     console.log(`External API: Fetching ${mode} price matching data for user ${userId}`);
 
@@ -143,11 +147,16 @@ export async function GET(request: NextRequest) {
         p_brand_filter: brandFilter || null,
         p_limit: remainingLimit,
         p_offset: currentOffset,
-        p_mode: mode
+        p_mode: mode,
+        ...(selectionId ? { p_selection_id: selectionId } : {})
       });
 
       if (error) {
         console.error('Error fetching priority products data:', error);
+
+        if (approvedDay && error.code === 'PT409') {
+          return NextResponse.json({ error: 'Morning prices changed during export', retryable: true }, { status: 503, headers: noStore });
+        }
 
         if (error.code === '42883' || error.code === 'PGRST202') {
           return NextResponse.json(

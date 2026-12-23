@@ -298,17 +298,17 @@ test('XML stage preserves leading zeroes, separates SKUs with missing GTINs and 
 });
 
 test('Ljustema full import accepts the current winter XML before staging', async t => {
-  const { result, calls } = await run(t, { url: ljustema, currentTime: Date.parse('2026-12-23T05:00:29Z'),
-    lastModified: 'Wed, 23 Dec 2026 03:04:49 GMT' });
+  const { result, calls } = await run(t, { url: ljustema, currentTime: Date.parse('2026-12-23T03:00:29Z'),
+    lastModified: 'Wed, 23 Dec 2026 02:04:49 GMT' });
   assert.equal(result.success, true);
   assert.equal(calls.length, 1);
 });
 
 for (const lastModified of [null, 'invalid', 'Tue, 22 Dec 2026 22:59:59 GMT',
-  'Wed, 23 Dec 2026 02:59:59 GMT', 'Wed, 23 Dec 2026 05:00:30 GMT']) {
+  'Wed, 23 Dec 2026 01:59:59 GMT', 'Wed, 23 Dec 2026 03:00:30 GMT']) {
   test(`Ljustema full import stops before any staging for Last-Modified ${lastModified}`, async t => {
     const { result, calls, cleanups } = await run(t, { url: ljustema,
-      currentTime: Date.parse('2026-12-23T05:00:29Z'), lastModified });
+      currentTime: Date.parse('2026-12-23T03:00:29Z'), lastModified });
     assert.equal(result.success, false);
     assert.match(result.errorMessage, /Last-Modified/);
     assert.equal(calls.length, 0);
@@ -316,14 +316,14 @@ for (const lastModified of [null, 'invalid', 'Tue, 22 Dec 2026 22:59:59 GMT',
   });
 }
 
-test('Stockholm 04:00 is inclusive in winter, summer and on both clock-change days', async t => {
+test('Stockholm 03:00 is inclusive in winter, summer and on both clock-change days', async t => {
   let now, modified;
   t.mock.method(Date, 'now', () => now);
   t.mock.method(global, 'fetch', async () => new Response('body', {
     headers: { 'Last-Modified': new Date(modified).toUTCString() },
   }));
-  for (const boundary of ['2026-12-23T03:00:00Z', '2026-07-14T02:00:00Z',
-    '2026-03-29T02:00:00Z', '2026-10-25T03:00:00Z']) {
+  for (const boundary of ['2026-12-23T02:00:00Z', '2026-07-14T01:00:00Z',
+    '2026-03-29T01:00:00Z', '2026-10-25T02:00:00Z']) {
     modified = Date.parse(boundary);
     now = modified + 3600000;
     assert.equal(await fetchGoogleFeed(ljustema, { fullSync: true }), 'body');

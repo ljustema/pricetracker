@@ -139,22 +139,35 @@ distinct products and compare stored script text with the committed sources.
 
 ## Ljustema morning processing
 
-FastCron calls the shop every 15 minutes from 07.00 through 10.45 Europe/Stockholm.
-The shop checks the authenticated CSV route with `morning=status` before queuing a job.
-The status is scoped to the validated key owner. The scheduled download uses
-`morning=required`, which checks the status again and returns a complete CSV with
-`X-Price-Matching-Day` or a retryable error. Manual CSV calls remain available.
+The six daily competitors enter the queue at 00.00 UTC. The shop generates
+its Swedish shop 1 Merchant XML at 03.00 Europe/Stockholm. The catalog sync
+is scheduled for 03.00 UTC. Full syncs require a current Last-Modified header
+at or after the 03.00 local file generation. Previews do not reschedule a job.
+Keep the UTC slots in the scheduler and the SQL selection in sync.
 
-The `price_matching_morning_status` service-role RPC checks today's latest full
-Google import, its product timestamps and absence of pending staging records.
-All active daily competitors must have completed a non-test run with actual new
-observations since 02.00 UTC. The hourly source needs a recent completed run,
-including its own completed check report for a valid zero-change run. The separate
-supplier and materialized-view refresh schedules do not decide readiness.
-The CSV retains the 72-hour limit on individual price observations.
+FastCron polls the shop every 15 minutes from 05.00 through 07.45 Stockholm.
+The last scheduled start is 07.30, with a five-minute allowance for delivery.
+07.45 is a status check. At 07.55 the automatic price worker stops and rolls
+back the current transaction. Earlier completed batches stay in effect.
+Manual actions and existing discount validity are independent of this window.
 
-Full syncs from Ljustema's Swedish shop 1 Merchant XML also verify Last-Modified
-against the 04.00 local generation. A missing or stale header stops the import.
-The catalog sync starts at 05.00 UTC. The second Google export at 11.00 local
-and Meta at 11.10 are for the advertising platforms, both scheduled at noon.
-Check the late file health alerts and verify the external import history separately.
+The authenticated CSV route with `morning=status` calls
+`price_matching_morning_status_v2` for the validated key owner. A completed
+catalog import with valid product timestamps is required. Failed competitors
+are skipped. Pending competitors hold the selection until 07.00 Stockholm.
+After that, only complete sources are included. A valid hourly discovery
+pass can retain verified prices from today's earlier successful runs.
+Observations must be timed within successful, unambiguous collection windows.
+The selection excludes products absent from the current catalog import and
+requires at least one usable price. Price ranking is applied after filtering.
+
+The shop downloads `morning=required`. This checks the status again and
+passes the server-issued selection ID to `get_morning_price_matching_export`
+for every page. An input change aborts the export so the shop can retry.
+Only complete files carry X-Price-Matching-Day. The general-purpose manual
+CSV keeps the 72-hour observation limit.
+
+The second Google export runs at 08.00 local and Meta at 08.10. Verify the
+08.35 Meta and 08.40 Google checks. They report missing or late matching.
+Both external feeds are scheduled for 09.00. Verify actual import history
+in Merchant Center and Commerce Manager separately.

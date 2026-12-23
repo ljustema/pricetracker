@@ -11,7 +11,7 @@ function isLjustemaGoogleFeed(url: string): boolean {
 }
 
 // Compare the local calendar day and hour separately. The UTC offset can
-// change between midnight and the 04:00 Stockholm generation on DST Sundays.
+// change between midnight and the 03:00 Stockholm generation on DST Sundays.
 function isTodaysLjustemaFeed(lastModified: string | null, now: number): boolean {
   if (!lastModified) return false;
   const modified = Date.parse(lastModified);
@@ -21,7 +21,7 @@ function isTodaysLjustemaFeed(lastModified: string | null, now: number): boolean
   const timeZone = 'Europe/Stockholm';
   const date = new Intl.DateTimeFormat('sv-SE', { timeZone });
   const hour = new Intl.DateTimeFormat('sv-SE', { timeZone, hour: '2-digit', hourCycle: 'h23' });
-  return date.format(modified) === date.format(now) && Number(hour.format(modified)) >= 4;
+  return date.format(modified) === date.format(now) && Number(hour.format(modified)) >= 3;
 }
 
 // Previews and credentials checks may inspect an older file. Only a full
@@ -44,7 +44,7 @@ export async function fetchGoogleFeed(url: string, { fullSync = false } = {}): P
   if (!response.ok) throw new Error(`Failed to fetch XML feed: HTTP ${response.status}`);
   if (checkDate && !isTodaysLjustemaFeed(response.headers.get('last-modified'), Date.now())) {
     await response.body?.cancel().catch(() => {});
-    throw new Error('Ljustema Google Feed requires a valid Last-Modified from today, 04:00 Europe/Stockholm or later, and not in the future');
+    throw new Error('Ljustema Google Feed requires a valid Last-Modified from today, 03:00 Europe/Stockholm or later, and not in the future');
   }
   try {
     return await response.text();
