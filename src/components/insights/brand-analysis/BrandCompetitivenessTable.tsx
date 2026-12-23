@@ -41,6 +41,7 @@ const BrandCompetitivenessTable: React.FC<BrandCompetitivenessTableProps> = ({
   onBrandClick,
   onViewAll
 }) => {
+  const [showAll, setShowAll] = useState(false);
   const [sortKey, setSortKey] = useState<SortKey>('market_dominance_percentage');
   const [sortDirection, setSortDirection] = useState<SortDirection>('desc');
 
@@ -79,7 +80,7 @@ const BrandCompetitivenessTable: React.FC<BrandCompetitivenessTableProps> = ({
       return sortDirection === 'asc' ? aNum - bNum : bNum - aNum;
     });
 
-    return showTopOnly ? sortedData.slice(0, topCount) : sortedData;
+    return showTopOnly && !showAll ? sortedData.slice(0, topCount) : sortedData;
   };
 
   const SortableHeader: React.FC<{ sortKey: SortKey; children: React.ReactNode }> = ({ 
@@ -132,13 +133,13 @@ const BrandCompetitivenessTable: React.FC<BrandCompetitivenessTableProps> = ({
         <div>
           <CardTitle>Brand Competitiveness</CardTitle>
           <p className="text-sm text-gray-500 mt-1">
-            Price competitiveness and market dominance per brand
+            One comparison per product against its lowest verified competitor price.
           </p>
         </div>
-        {showTopOnly && data.length > topCount && onViewAll && (
-          <Button variant="outline" onClick={onViewAll} className="flex items-center gap-2">
+        {showTopOnly && data.length > topCount && (
+          <Button variant="outline" onClick={onViewAll || (() => setShowAll(value => !value))} className="flex items-center gap-2">
             <Eye className="h-4 w-4" />
-            View All ({data.length})
+            {showAll ? 'Show Top ' + topCount : 'View All (' + data.length + ')'}
           </Button>
         )}
       </CardHeader>
@@ -154,7 +155,7 @@ const BrandCompetitivenessTable: React.FC<BrandCompetitivenessTableProps> = ({
                 <tr>
                   <SortableHeader sortKey="brand_name">Brand</SortableHeader>
                   <SortableHeader sortKey="total_products_with_prices">Products</SortableHeader>
-                  <SortableHeader sortKey="market_dominance_percentage">Market Dominance</SortableHeader>
+                  <SortableHeader sortKey="market_dominance_percentage">Cheaper or Equal %</SortableHeader>
                   <SortableHeader sortKey="cheapest_percentage">Cheapest %</SortableHeader>
                   <SortableHeader sortKey="same_price_percentage">Same Price %</SortableHeader>
                   <SortableHeader sortKey="more_expensive_percentage">More Expensive %</SortableHeader>

@@ -25,13 +25,7 @@ export async function GET(request: NextRequest) {
 
     const supabase = createSupabaseAdminClient();
 
-    // Get brands we have products for
-    const { data, error } = await supabase
-      .from('products')
-      .select('brand')
-      .eq('user_id', userId)
-      .not('brand', 'is', null)
-      .or('our_wholesale_price.not.is.null,our_retail_price.not.is.null');
+    const { data, error } = await supabase.rpc('insight_current_market', { p_user_id: userId });
 
     if (error) {
       console.error('Database error:', error);
@@ -41,22 +35,7 @@ export async function GET(request: NextRequest) {
       );
     }
 
-    // Count products per brand
-    const brandCounts = (data || []).reduce((acc: Record<string, number>, item) => {
-      if (item.brand) {
-        acc[item.brand] = (acc[item.brand] || 0) + 1;
-      }
-      return acc;
-    }, {});
-
-    // Transform to array and filter by minimum products
-    const transformedData: BrandData[] = Object.entries(brandCounts)
-      .filter(([_, count]) => count >= minProducts)
-      .map(([name, count]) => ({
-        name,
-        product_count: count
-      }))
-      .sort((a, b) => b.product_count - a.product_count);
+    const transformedData = data.brands.filter((item: BrandData) => item.product_count >= minProducts);
 
     return NextResponse.json({
       success: true,

@@ -1,3 +1,4 @@
+import { csvCell } from '../csv';
 import { NextRequest, NextResponse } from 'next/server';
 import { getServerSession } from 'next-auth';
 import { authOptions } from '@/lib/auth/options';
@@ -43,7 +44,7 @@ export async function GET(request: NextRequest) {
     const { searchParams } = new URL(request.url);
 
     // Parse query parameters
-    const minProducts = parseInt(searchParams.get('min_products') || '100');
+    const minProducts = parseInt(searchParams.get('min_products') || '50');
     const maxAvgStock = parseFloat(searchParams.get('max_avg_stock') || '50.0');
 
     console.time('api-brand-analysis-cross-docking-opportunities');
@@ -51,8 +52,9 @@ export async function GET(request: NextRequest) {
     const supabase = createSupabaseAdminClient();
 
     // Call the database function to get cross-docking friendly brands
-    const { data, error } = await supabase.rpc('get_cross_docking_friendly_brands', {
+    const { data: result, error } = await supabase.rpc('insight_brand_opportunities', {
       p_user_id: userId,
+      p_competitor_id: searchParams.get('competitor_id') || null,
       p_min_products: minProducts,
       p_max_avg_stock: maxAvgStock
     });
@@ -68,7 +70,7 @@ export async function GET(request: NextRequest) {
     console.timeEnd('api-brand-analysis-cross-docking-opportunities');
 
     // Transform the data for the frontend
-    const transformedData: CrossDockingOpportunitiesData[] = (data || []).map((row: CrossDockingOpportunitiesDataRow) => ({
+    const transformedData: CrossDockingOpportunitiesData[] = result.docking.map((row: CrossDockingOpportunitiesDataRow) => ({
       brand_name: row.brand_name,
       total_products: row.total_products,
       competitor_count: row.competitor_count,
@@ -141,13 +143,14 @@ export async function POST(request: NextRequest) {
 
     const userId = ensureUUID(session.user.id);
     const body = await request.json();
-    const { min_products = 100, max_avg_stock = 50.0, format = 'csv' } = body;
+    const { min_products = 50, max_avg_stock = 50.0, format = 'csv' } = body;
 
     const supabase = createSupabaseAdminClient();
 
     // Get the data for export
-    const { data, error } = await supabase.rpc('get_cross_docking_friendly_brands', {
+    const { data: result, error } = await supabase.rpc('insight_brand_opportunities', {
       p_user_id: userId,
+      p_competitor_id: body.competitor_id || null,
       p_min_products: min_products,
       p_max_avg_stock: max_avg_stock
     });
@@ -160,6 +163,7 @@ export async function POST(request: NextRequest) {
       );
     }
 
+    const data = result.docking;
     if (format === 'csv') {
       // Convert to CSV format
       const headers = [
@@ -178,16 +182,16 @@ export async function POST(request: NextRequest) {
       const csvRows = [
         headers.join(','),
         ...(data || []).map((row: CrossDockingOpportunitiesDataRow) => [
-          `"${row.brand_name}"`,
+          csvCell(row.brand_name),
           row.total_products,
           row.competitor_count,
-          parseFloat(row.avg_stock_level || '0').toFixed(2),
+          row.avg_stock_level == null ? '' : Number(row.avg_stock_level).toFixed(2),
           row.products_with_low_stock,
           parseFloat(row.low_stock_percentage || '0').toFixed(2),
           parseFloat(row.avg_competitor_price || '0').toFixed(2),
-          `"${row.stock_turnover_indicator}"`,
+          csvCell(row.stock_turnover_indicator),
           parseFloat(row.cross_docking_suitability_score || '0').toFixed(2),
-          `"${row.suitability_reason}"`
+          csvCell(row.suitability_reason)
         ].join(','))
       ];
 

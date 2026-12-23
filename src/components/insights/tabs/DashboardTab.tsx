@@ -3,7 +3,6 @@
 import React, { useState, useEffect } from 'react';
 import Link from 'next/link';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
-import { useToast } from '@/components/ui/use-toast';
 import { formatCurrency } from '@/lib/utils/format';
 import { StockBadgeCompact } from '@/components/ui/stock-badge';
 import { Button } from '@/components/ui/button';
@@ -35,855 +34,246 @@ interface DashboardKPIs {
   brandsCount: number;
 }
 
-interface PriceChange {
-  id: string;
-  product_id: string;
-  competitor_id: string | null;
-  integration_id: string | null;
-  old_competitor_price?: number;
-  new_competitor_price?: number;
-  old_our_retail_price?: number;
-  new_our_retail_price?: number;
-  price_change_percentage: number;
-  changed_at: string;
-  products: {
-    name: string;
-  };
-  competitors?: {
-    name: string;
-  };
-  integrations?: {
-    name: string;
-  };
-}
-
 interface Product {
   id: string;
   name: string;
-  sku: string | null;
-  ean: string | null;
   brand: string | null;
-  brand_id: string;
-  our_price: number | null;
+  brands: { name: string | null };
+  our_retail_price: number;
+  currency_code: string | null;
   created_at: string;
-  brands: {
-    name: string;
-  };
 }
 
-interface StockChange {
+interface Activity {
   id: string;
   product_id: string;
-  competitor_id: string;
-  old_stock_quantity: number | null;
-  new_stock_quantity: number | null;
-  old_stock_status: string | null;
-  new_stock_status: string | null;
-  stock_change_quantity: number | null;
+  products: { name: string };
   changed_at: string;
-  products: {
-    name: string;
-  };
-  competitors: {
-    name: string;
-  };
 }
 
-interface SupplierPriceChange {
-  id: string;
-  product_id: string;
-  supplier_id: string | null;
-  integration_id: string | null;
-  old_supplier_price: number | null;
-  new_supplier_price: number | null;
-  old_our_wholesale_price: number | null;
-  new_our_wholesale_price: number | null;
-  price_change_percentage: number | null;
-  changed_at: string;
-  products: {
-    name: string;
-  };
-  suppliers: {
-    name: string;
-  } | null;
-  integrations: {
-    name: string;
-  } | null;
+interface PriceChange extends Activity {
+  price_change_percentage: number;
+  currency_code: string | null;
 }
 
 interface DashboardActivity {
-  latestCompetitorPriceChanges: PriceChange[];
-  latestOurRetailPriceChanges: PriceChange[];
+  latestCompetitorPriceChanges: (PriceChange & {
+    competitors: { name: string };
+    old_competitor_price: number;
+    new_competitor_price: number;
+  })[];
+  latestOurRetailPriceChanges: (PriceChange & {
+    integrations: { name: string };
+    old_our_retail_price: number;
+    new_our_retail_price: number;
+  })[];
   latestProducts: Product[];
-  latestStockChanges: StockChange[];
-  latestSupplierPriceChanges: SupplierPriceChange[];
-  latestOurWholesalePriceChanges: SupplierPriceChange[];
+  latestStockChanges: (Activity & {
+    competitors: { name: string };
+    old_stock_quantity: number;
+    new_stock_quantity: number;
+    new_stock_status: string | null;
+    stock_change_quantity: number;
+  })[];
+  latestSupplierPriceChanges: (PriceChange & {
+    suppliers: { name: string };
+    old_supplier_price: number;
+    new_supplier_price: number;
+  })[];
+  latestOurWholesalePriceChanges: (PriceChange & {
+    integrations: { name: string };
+    old_our_wholesale_price: number;
+    new_our_wholesale_price: number;
+  })[];
+}
+
+function ActivityCard<T extends { id: string }>({ title, empty, rows, children }: {
+  title: string;
+  empty: string;
+  rows: T[];
+  children: (row: T) => React.ReactNode;
+}) {
+  const render = (row: T) => <div key={row.id} className="border-b pb-3 last:border-0">{children(row)}</div>;
+  return (
+    <Card>
+      <CardHeader>
+        <div className="flex items-center justify-between gap-2">
+          <CardTitle>{title}</CardTitle>
+          {rows.length > 5 && (
+            <Dialog>
+              <DialogTrigger asChild><Button variant="outline" size="sm">See more</Button></DialogTrigger>
+              <DialogContent className="w-[94vw] sm:w-[70vw] !max-w-3xl max-h-[85vh]">
+                <DialogHeader>
+                  <DialogTitle>{title}</DialogTitle>
+                  <DialogDescription>Latest {rows.length} entries for our active products</DialogDescription>
+                </DialogHeader>
+                <div className="overflow-y-auto max-h-[60vh] space-y-3 pr-4">{rows.map(render)}</div>
+              </DialogContent>
+            </Dialog>
+          )}
+        </div>
+      </CardHeader>
+      <CardContent>
+        {rows.length === 0 ? <p className="text-center py-4 text-gray-500">{empty}</p> :
+          <div className="space-y-4">{rows.slice(0, 5).map(render)}</div>}
+      </CardContent>
+    </Card>
+  );
+}
+
+function Entry({ id, name, source, date, children }: {
+  id: string; name: string; source: string; date: string; children: React.ReactNode;
+}) {
+  return (
+    <>
+      <div className="flex justify-between items-start gap-3">
+        <div className="min-w-0 break-words">
+          <Link href={`/app-routes/products/${id}`} className="font-medium text-indigo-600 hover:text-indigo-800 hover:underline">
+            {name}
+          </Link>
+          <p className="text-sm text-gray-500">{source}</p>
+        </div>
+        <div className="text-right">{children}</div>
+      </div>
+      <div className="text-xs text-gray-400 mt-1">{date ? new Date(date).toLocaleString() : 'Date unavailable'}</div>
+    </>
+  );
+}
+
+function price(value: number, currency: string | null) {
+  return currency && /^[a-z]{3}$/i.test(currency) ? formatCurrency(value, currency) : value.toLocaleString();
+}
+
+function PriceEntry({ row, source, previous, current }: {
+  row: PriceChange; source: string; previous: number; current: number;
+}) {
+  return (
+    <Entry id={row.product_id} name={row.products.name} source={source} date={row.changed_at}>
+      <div className={current > previous ? 'font-medium text-green-600' : 'font-medium text-red-600'}>
+        {current > previous ? '+' : ''}{row.price_change_percentage.toFixed(2)}%
+      </div>
+      <div className="text-sm text-gray-500">{price(previous, row.currency_code)} → {price(current, row.currency_code)}</div>
+    </Entry>
+  );
+}
+
+function useDashboardData<T>(path: string) {
+  const [data, setData] = useState<T | null>();
+  useEffect(() => {
+    const controller = new AbortController();
+    fetch('/api/insights/dashboard/' + path, { signal: controller.signal })
+      .then(response => {
+        if (!response.ok) throw new Error('Failed to load dashboard');
+        return response.json();
+      })
+      .then(setData)
+      .catch(() => { if (!controller.signal.aborted) setData(null); });
+    return () => controller.abort();
+  }, [path]);
+  return data;
 }
 
 const DashboardTab: React.FC = () => {
-  const [kpis, setKpis] = useState<DashboardKPIs | null>(null);
-  const [activity, setActivity] = useState<DashboardActivity | null>(null);
-  const [isLoadingKpis, setIsLoadingKpis] = useState(true);
-  const [isLoadingActivity, setIsLoadingActivity] = useState(true);
-  const [error, setError] = useState<string | null>(null);
-  const { toast } = useToast();
-
-  // Modal states
-  const [modalData, setModalData] = useState<{
-    latestCompetitorPriceChanges: PriceChange[];
-    latestOurRetailPriceChanges: PriceChange[];
-    latestProducts: Product[];
-    latestStockChanges: StockChange[];
-    latestSupplierPriceChanges: SupplierPriceChange[];
-    latestOurWholesalePriceChanges: SupplierPriceChange[];
-  } | null>(null);
-  const [isLoadingModal, setIsLoadingModal] = useState(false);
-
-  // Fetch extended data for modals
-  const fetchModalData = async () => {
-    if (modalData) return; // Already loaded
-
-    try {
-      setIsLoadingModal(true);
-      const response = await fetch('/api/insights/dashboard/activity?limit=50');
-      if (!response.ok) {
-        throw new Error(`Failed to fetch extended activity data: ${response.statusText}`);
-      }
-      const data = await response.json();
-      setModalData(data);
-    } catch (err) {
-      console.error('Error fetching extended activity data:', err);
-      toast({
-        title: 'Error',
-        description: 'Failed to load extended activity data',
-        variant: 'destructive',
-      });
-    } finally {
-      setIsLoadingModal(false);
-    }
-  };
-
-  // Fetch KPIs
-  useEffect(() => {
-    const fetchKpis = async () => {
-      try {
-        setIsLoadingKpis(true);
-        const response = await fetch('/api/insights/dashboard/kpis');
-        if (!response.ok) {
-          throw new Error(`Failed to fetch KPIs: ${response.statusText}`);
-        }
-        const data = await response.json();
-        setKpis(data);
-      } catch (err) {
-        console.error('Error fetching KPIs:', err);
-        setError(err instanceof Error ? err.message : 'Failed to fetch KPIs');
-        toast({
-          title: 'Error',
-          description: 'Failed to load dashboard KPIs',
-          variant: 'destructive',
-        });
-      } finally {
-        setIsLoadingKpis(false);
-      }
-    };
-
-    fetchKpis();
-  }, [toast]);
-
-  // Fetch activity data
-  useEffect(() => {
-    const fetchActivity = async () => {
-      try {
-        setIsLoadingActivity(true);
-        const response = await fetch('/api/insights/dashboard/activity');
-        if (!response.ok) {
-          throw new Error(`Failed to fetch activity data: ${response.statusText}`);
-        }
-        const data = await response.json();
-        setActivity(data);
-      } catch (err) {
-        console.error('Error fetching activity data:', err);
-        setError(err instanceof Error ? err.message : 'Failed to fetch activity data');
-        toast({
-          title: 'Error',
-          description: 'Failed to load dashboard activity',
-          variant: 'destructive',
-        });
-      } finally {
-        setIsLoadingActivity(false);
-      }
-    };
-
-    fetchActivity();
-  }, [toast]);
-
-  if (isLoadingKpis || isLoadingActivity) {
-    return <div className="text-center py-8">Loading dashboard data...</div>;
-  }
-
-  if (error) {
-    return <div className="text-center py-8 text-red-500">Error: {error}</div>;
-  }
-
-  if (!kpis || !activity) {
-    return <div className="text-center py-8">No dashboard data available</div>;
-  }
+  const kpis = useDashboardData<DashboardKPIs>('kpis');
+  const activity = useDashboardData<DashboardActivity>('activity?limit=50');
 
   return (
     <div className="space-y-6">
-      {/* KPIs Section */}
-      <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-        <Card>
-          <CardHeader className="flex flex-row items-center justify-between space-y-0 pb-2">
-            <CardTitle className="text-sm font-medium">Total Products</CardTitle>
-            <div className="bg-indigo-50 p-2 rounded-full">
-              <ProductIcon />
-            </div>
-          </CardHeader>
-          <CardContent>
-            <div className="text-2xl font-bold">{kpis.productsCount.toLocaleString()}</div>
-            <p className="text-xs text-muted-foreground">
-              Active products in your catalog
-            </p>
-          </CardContent>
-        </Card>
-
-        <Card>
-          <CardHeader className="flex flex-row items-center justify-between space-y-0 pb-2">
-            <CardTitle className="text-sm font-medium">Active Competitors</CardTitle>
-            <div className="bg-indigo-50 p-2 rounded-full">
-              <CompetitorIcon />
-            </div>
-          </CardHeader>
-          <CardContent>
-            <div className="text-2xl font-bold">{kpis.competitorsCount.toLocaleString()}</div>
-            <p className="text-xs text-muted-foreground">
-              Competitors you're tracking
-            </p>
-          </CardContent>
-        </Card>
-
-        <Card>
-          <CardHeader className="flex flex-row items-center justify-between space-y-0 pb-2">
-            <CardTitle className="text-sm font-medium">Active Brands</CardTitle>
-            <div className="bg-indigo-50 p-2 rounded-full">
-              <BrandIcon />
-            </div>
-          </CardHeader>
-          <CardContent>
-            <div className="text-2xl font-bold">{kpis.brandsCount.toLocaleString()}</div>
-            <p className="text-xs text-muted-foreground">
-              Brands in your product catalog
-            </p>
-          </CardContent>
-        </Card>
-      </div>
-
-      {/* Recent Activity Section */}
-      <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
-        {/* Recent Competitor Price Changes */}
-        <Card>
-          <CardHeader>
-            <div className="flex justify-between items-center">
-              <CardTitle>Recent Competitor Price Changes</CardTitle>
-              <Dialog>
-                <DialogTrigger asChild>
-                  <Button variant="outline" size="sm" onClick={fetchModalData}>
-                    See more
-                  </Button>
-                </DialogTrigger>
-                <DialogContent className="w-[50vw] !max-w-none max-h-[80vh]">
-                  <DialogHeader>
-                    <DialogTitle>Recent Competitor Price Changes (Latest 50)</DialogTitle>
-                    <DialogDescription>
-                      View the latest 50 competitor price changes from your tracked products.
-                    </DialogDescription>
-                  </DialogHeader>
-                  <div className="overflow-y-auto max-h-[60vh] space-y-3 pr-4">
-                    {isLoadingModal ? (
-                      <div className="text-center py-8">Loading...</div>
-                    ) : modalData?.latestCompetitorPriceChanges ? (
-                      modalData.latestCompetitorPriceChanges.map((priceChange) => (
-                        <div key={priceChange.id} className="border-b pb-3 last:border-0">
-                          <div className="flex justify-between items-start">
-                            <div>
-                              <Link
-                                href={`/app-routes/products/${priceChange.product_id}`}
-                                className="font-medium text-indigo-600 hover:text-indigo-800 hover:underline"
-                                target="_blank"
-                              >
-                                {priceChange.products.name}
-                              </Link>
-                              <p className="text-sm text-gray-500">
-                                {priceChange.competitors?.name || 'Unknown competitor'}
-                              </p>
-                            </div>
-                            <div className="text-right">
-                              <div className={`font-medium ${(priceChange.price_change_percentage || 0) > 0 ? 'text-green-600' : 'text-red-600'}`}>
-                                {(priceChange.price_change_percentage || 0) > 0 ? '+' : ''}{(priceChange.price_change_percentage || 0).toFixed(2)}%
-                              </div>
-                              <div className="text-sm text-gray-500">
-                                {formatCurrency(priceChange.old_competitor_price || 0)} → {formatCurrency(priceChange.new_competitor_price || 0)}
-                              </div>
-                            </div>
-                          </div>
-                          <div className="text-xs text-gray-400 mt-1">
-                            {new Date(priceChange.changed_at).toLocaleString()}
-                          </div>
-                        </div>
-                      ))
-                    ) : (
-                      <div className="text-center py-8 text-gray-500">No recent competitor price changes</div>
-                    )}
-                  </div>
-                </DialogContent>
-              </Dialog>
-            </div>
-          </CardHeader>
-          <CardContent>
-            {(activity.latestCompetitorPriceChanges || []).length === 0 ? (
-              <div className="text-center py-4 text-gray-500">
-                <p>No recent competitor price changes</p>
+      {kpis === undefined ? <p>Loading dashboard data...</p> : kpis === null ? (
+        <p role="alert">Could not load catalog totals.</p>
+      ) : (
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+          <Card>
+            <CardHeader className="flex flex-row items-center justify-between space-y-0 pb-2">
+              <CardTitle className="text-sm font-medium">Our Products</CardTitle>
+              <div className="bg-indigo-50 p-2 rounded-full">
+                <ProductIcon />
               </div>
-            ) : (
-              <div className="space-y-4">
-                {(activity.latestCompetitorPriceChanges || []).map((priceChange) => (
-                  <div key={priceChange.id} className="border-b pb-3 last:border-0">
-                    <div className="flex justify-between items-start">
-                      <div>
-                        <Link 
-                          href={`/app-routes/products/${priceChange.product_id}`}
-                          className="font-medium text-indigo-600 hover:text-indigo-800 hover:underline"
-                        >
-                          {priceChange.products.name}
-                        </Link>
-                        <p className="text-sm text-gray-500">
-                          {priceChange.competitors?.name || 'Unknown competitor'}
-                        </p>
-                      </div>
-                      <div className="text-right">
-                        <div className={`font-medium ${(priceChange.price_change_percentage || 0) > 0 ? 'text-green-600' : 'text-red-600'}`}>
-                          {(priceChange.price_change_percentage || 0) > 0 ? '+' : ''}{(priceChange.price_change_percentage || 0).toFixed(2)}%
-                        </div>
-                        <div className="text-sm text-gray-500">
-                          {formatCurrency(priceChange.old_competitor_price || 0)} → {formatCurrency(priceChange.new_competitor_price || 0)}
-                        </div>
-                      </div>
-                    </div>
-                    <div className="text-xs text-gray-400 mt-1">
-                      {new Date(priceChange.changed_at).toLocaleString()}
-                    </div>
-                  </div>
-                ))}
+            </CardHeader>
+            <CardContent>
+              <div className="text-2xl font-bold">{kpis.productsCount.toLocaleString()}</div>
+              <p className="text-xs text-muted-foreground">
+                Active products with our retail price
+              </p>
+            </CardContent>
+          </Card>
+
+          <Card>
+            <CardHeader className="flex flex-row items-center justify-between space-y-0 pb-2">
+              <CardTitle className="text-sm font-medium">Active Competitors</CardTitle>
+              <div className="bg-indigo-50 p-2 rounded-full">
+                <CompetitorIcon />
               </div>
+            </CardHeader>
+            <CardContent>
+              <div className="text-2xl font-bold">{kpis.competitorsCount.toLocaleString()}</div>
+              <p className="text-xs text-muted-foreground">
+                Competitors you're tracking
+              </p>
+            </CardContent>
+          </Card>
+
+          <Card>
+            <CardHeader className="flex flex-row items-center justify-between space-y-0 pb-2">
+              <CardTitle className="text-sm font-medium">Active Brands</CardTitle>
+              <div className="bg-indigo-50 p-2 rounded-full">
+                <BrandIcon />
+              </div>
+            </CardHeader>
+            <CardContent>
+              <div className="text-2xl font-bold">{kpis.brandsCount.toLocaleString()}</div>
+              <p className="text-xs text-muted-foreground">
+                Active brands with our products
+              </p>
+            </CardContent>
+          </Card>
+        </div>
+      )}
+      {activity === undefined ? <p>Loading recent activity...</p> : activity === null ? (
+        <p role="alert">Could not load recent activity.</p>
+      ) : (
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
+          <ActivityCard title="Recent Competitor Price Changes" empty="No recent competitor price changes"
+            rows={activity.latestCompetitorPriceChanges}>
+            {row => <PriceEntry row={row} source={row.competitors.name}
+              previous={row.old_competitor_price} current={row.new_competitor_price} />}
+          </ActivityCard>
+          <ActivityCard title="Recent Retail Price Changes" empty="No recent retail price changes"
+            rows={activity.latestOurRetailPriceChanges}>
+            {row => <PriceEntry row={row} source={row.integrations.name}
+              previous={row.old_our_retail_price} current={row.new_our_retail_price} />}
+          </ActivityCard>
+          <ActivityCard title="Recent Supplier Price Changes" empty="No recent supplier price changes"
+            rows={activity.latestSupplierPriceChanges}>
+            {row => <PriceEntry row={row} source={row.suppliers.name}
+              previous={row.old_supplier_price} current={row.new_supplier_price} />}
+          </ActivityCard>
+          <ActivityCard title="Recent Wholesale Price Changes" empty="No recent wholesale price changes"
+            rows={activity.latestOurWholesalePriceChanges}>
+            {row => <PriceEntry row={row} source={row.integrations.name}
+              previous={row.old_our_wholesale_price} current={row.new_our_wholesale_price} />}
+          </ActivityCard>
+          <ActivityCard title="Recently Added Products" empty="No recently added products" rows={activity.latestProducts}>
+            {row => (
+              <Entry id={row.id} name={row.name} source={row.brands.name || row.brand || 'No brand'} date={row.created_at}>
+                {price(row.our_retail_price, row.currency_code)}
+              </Entry>
             )}
-          </CardContent>
-        </Card>
-
-        {/* Recent Our Retail Price Changes */}
-        <Card>
-          <CardHeader>
-            <div className="flex justify-between items-center">
-              <CardTitle>Recent Our Retail Price Changes</CardTitle>
-              <Dialog>
-                <DialogTrigger asChild>
-                  <Button variant="outline" size="sm" onClick={fetchModalData}>
-                    See more
-                  </Button>
-                </DialogTrigger>
-                <DialogContent className="w-[50vw] !max-w-none max-h-[80vh]">
-                  <DialogHeader>
-                    <DialogTitle>Recent Our Retail Price Changes (Latest 50)</DialogTitle>
-                    <DialogDescription>
-                      View the latest 50 retail price changes from your integrations.
-                    </DialogDescription>
-                  </DialogHeader>
-                  <div className="overflow-y-auto max-h-[60vh] space-y-3 pr-4">
-                    {isLoadingModal ? (
-                      <div className="text-center py-8">Loading...</div>
-                    ) : modalData?.latestOurRetailPriceChanges ? (
-                      modalData.latestOurRetailPriceChanges.map((priceChange) => (
-                        <div key={priceChange.id} className="border-b pb-3 last:border-0">
-                          <div className="flex justify-between items-start">
-                            <div>
-                              <Link
-                                href={`/app-routes/products/${priceChange.product_id}`}
-                                className="font-medium text-indigo-600 hover:text-indigo-800 hover:underline"
-                                target="_blank"
-                              >
-                                {priceChange.products.name}
-                              </Link>
-                              <p className="text-sm text-gray-500">
-                                {priceChange.integrations?.name || 'Unknown integration'}
-                              </p>
-                            </div>
-                            <div className="text-right">
-                              <div className={`font-medium ${(priceChange.price_change_percentage || 0) > 0 ? 'text-green-600' : 'text-red-600'}`}>
-                                {(priceChange.price_change_percentage || 0) > 0 ? '+' : ''}{(priceChange.price_change_percentage || 0).toFixed(2)}%
-                              </div>
-                              <div className="text-sm text-gray-500">
-                                {formatCurrency(priceChange.old_our_retail_price || 0)} → {formatCurrency(priceChange.new_our_retail_price || 0)}
-                              </div>
-                            </div>
-                          </div>
-                          <div className="text-xs text-gray-400 mt-1">
-                            {new Date(priceChange.changed_at).toLocaleString()}
-                          </div>
-                        </div>
-                      ))
-                    ) : (
-                      <div className="text-center py-8 text-gray-500">No recent retail price changes</div>
-                    )}
-                  </div>
-                </DialogContent>
-              </Dialog>
-            </div>
-          </CardHeader>
-          <CardContent>
-            {(activity.latestOurRetailPriceChanges || []).length === 0 ? (
-              <div className="text-center py-4 text-gray-500">
-                <p>No recent retail price changes</p>
-              </div>
-            ) : (
-              <div className="space-y-4">
-                {(activity.latestOurRetailPriceChanges || []).map((priceChange) => (
-                  <div key={priceChange.id} className="border-b pb-3 last:border-0">
-                    <div className="flex justify-between items-start">
-                      <div>
-                        <Link
-                          href={`/app-routes/products/${priceChange.product_id}`}
-                          className="font-medium text-indigo-600 hover:text-indigo-800 hover:underline"
-                        >
-                          {priceChange.products.name}
-                        </Link>
-                        <p className="text-sm text-gray-500">
-                          {priceChange.integrations?.name || 'Unknown integration'}
-                        </p>
-                      </div>
-                      <div className="text-right">
-                        <div className={`font-medium ${(priceChange.price_change_percentage || 0) > 0 ? 'text-green-600' : 'text-red-600'}`}>
-                          {(priceChange.price_change_percentage || 0) > 0 ? '+' : ''}{(priceChange.price_change_percentage || 0).toFixed(2)}%
-                        </div>
-                        <div className="text-sm text-gray-500">
-                          {formatCurrency(priceChange.old_our_retail_price || 0)} → {formatCurrency(priceChange.new_our_retail_price || 0)}
-                        </div>
-                      </div>
-                    </div>
-                    <div className="text-xs text-gray-400 mt-1">
-                      {new Date(priceChange.changed_at).toLocaleString()}
-                    </div>
-                  </div>
-                ))}
-              </div>
+          </ActivityCard>
+          <ActivityCard title="Recent Stock Changes" empty="No recent competitor stock quantity changes"
+            rows={activity.latestStockChanges}>
+            {row => (
+              <Entry id={row.product_id} name={row.products.name} source={row.competitors.name} date={row.changed_at}>
+                <StockBadgeCompact stockQuantity={row.new_stock_quantity} stockStatus={row.new_stock_status} />
+                <div className={row.stock_change_quantity > 0 ? 'text-green-600' : 'text-red-600'}>
+                  {row.stock_change_quantity > 0 ? '+' : ''}{row.stock_change_quantity}
+                </div>
+                <div className="text-sm text-gray-500">{row.old_stock_quantity} → {row.new_stock_quantity}</div>
+              </Entry>
             )}
-          </CardContent>
-        </Card>
-      </div>
-
-      {/* Second row for supplier price changes */}
-      <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
-        {/* Recent Supplier Price Changes */}
-        <Card>
-          <CardHeader>
-            <div className="flex justify-between items-center">
-              <CardTitle>Recent Supplier Price Changes</CardTitle>
-              <Dialog>
-                <DialogTrigger asChild>
-                  <Button variant="outline" size="sm" onClick={fetchModalData}>
-                    See more
-                  </Button>
-                </DialogTrigger>
-                <DialogContent className="w-[50vw] !max-w-none max-h-[80vh]">
-                  <DialogHeader>
-                    <DialogTitle>Recent Supplier Price Changes (Latest 50)</DialogTitle>
-                    <DialogDescription>
-                      View the latest 50 supplier price changes from your tracked suppliers.
-                    </DialogDescription>
-                  </DialogHeader>
-                  <div className="overflow-y-auto max-h-[60vh] space-y-3 pr-4">
-                    {isLoadingModal ? (
-                      <div className="text-center py-8">Loading...</div>
-                    ) : modalData?.latestSupplierPriceChanges ? (
-                      modalData.latestSupplierPriceChanges.map((supplierPriceChange) => (
-                        <div key={supplierPriceChange.id} className="border-b pb-3 last:border-0">
-                          <div className="flex justify-between items-start">
-                            <div>
-                              <Link
-                                href={`/app-routes/products/${supplierPriceChange.product_id}`}
-                                className="font-medium text-indigo-600 hover:text-indigo-800 hover:underline"
-                                target="_blank"
-                              >
-                                {supplierPriceChange.products.name}
-                              </Link>
-                              <p className="text-sm text-gray-500">
-                                {supplierPriceChange.suppliers?.name || 'Unknown supplier'}
-                              </p>
-                            </div>
-                            <div className="text-right">
-                              <div className={`font-medium ${(supplierPriceChange.price_change_percentage || 0) > 0 ? 'text-green-600' : 'text-red-600'}`}>
-                                {(supplierPriceChange.price_change_percentage || 0) > 0 ? '+' : ''}{(supplierPriceChange.price_change_percentage || 0).toFixed(2)}%
-                              </div>
-                              <div className="text-sm text-gray-500">
-                                {formatCurrency(supplierPriceChange.old_supplier_price || 0)} → {formatCurrency(supplierPriceChange.new_supplier_price || 0)}
-                              </div>
-                            </div>
-                          </div>
-                          <div className="text-xs text-gray-400 mt-1">
-                            {new Date(supplierPriceChange.changed_at).toLocaleString()}
-                          </div>
-                        </div>
-                      ))
-                    ) : (
-                      <div className="text-center py-8 text-gray-500">No supplier price changes found</div>
-                    )}
-                  </div>
-                </DialogContent>
-              </Dialog>
-            </div>
-          </CardHeader>
-          <CardContent>
-            {(activity.latestSupplierPriceChanges || []).length === 0 ? (
-              <div className="text-center py-4 text-gray-500">
-                <p>No recent supplier price changes</p>
-              </div>
-            ) : (
-              <div className="space-y-4">
-                {(activity.latestSupplierPriceChanges || []).map((supplierPriceChange) => (
-                  <div key={supplierPriceChange.id} className="border-b pb-3 last:border-0">
-                    <div className="flex justify-between items-start">
-                      <div>
-                        <Link
-                          href={`/app-routes/products/${supplierPriceChange.product_id}`}
-                          className="font-medium text-indigo-600 hover:text-indigo-800 hover:underline"
-                        >
-                          {supplierPriceChange.products.name}
-                        </Link>
-                        <p className="text-sm text-gray-500">
-                          {supplierPriceChange.suppliers?.name || 'Unknown supplier'}
-                        </p>
-                      </div>
-                      <div className="text-right">
-                        <div className={`font-medium ${(supplierPriceChange.price_change_percentage || 0) > 0 ? 'text-green-600' : 'text-red-600'}`}>
-                          {(supplierPriceChange.price_change_percentage || 0) > 0 ? '+' : ''}{(supplierPriceChange.price_change_percentage || 0).toFixed(2)}%
-                        </div>
-                        <div className="text-sm text-gray-500">
-                          {formatCurrency(supplierPriceChange.old_supplier_price || 0)} → {formatCurrency(supplierPriceChange.new_supplier_price || 0)}
-                        </div>
-                      </div>
-                    </div>
-                    <div className="text-xs text-gray-400 mt-1">
-                      {new Date(supplierPriceChange.changed_at).toLocaleString()}
-                    </div>
-                  </div>
-                ))}
-              </div>
-            )}
-          </CardContent>
-        </Card>
-
-        {/* Recent Our Wholesale Price Changes */}
-        <Card>
-          <CardHeader>
-            <div className="flex justify-between items-center">
-              <CardTitle>Recent Our Wholesale Price Changes</CardTitle>
-              <Dialog>
-                <DialogTrigger asChild>
-                  <Button variant="outline" size="sm" onClick={fetchModalData}>
-                    See more
-                  </Button>
-                </DialogTrigger>
-                <DialogContent className="w-[50vw] !max-w-none max-h-[80vh]">
-                  <DialogHeader>
-                    <DialogTitle>Recent Our Wholesale Price Changes (Latest 50)</DialogTitle>
-                    <DialogDescription>
-                      View the latest 50 wholesale price changes from your integrations.
-                    </DialogDescription>
-                  </DialogHeader>
-                  <div className="overflow-y-auto max-h-[60vh] space-y-3 pr-4">
-                    {isLoadingModal ? (
-                      <div className="text-center py-8">Loading...</div>
-                    ) : modalData?.latestOurWholesalePriceChanges ? (
-                      modalData.latestOurWholesalePriceChanges.map((priceChange) => (
-                        <div key={priceChange.id} className="border-b pb-3 last:border-0">
-                          <div className="flex justify-between items-start">
-                            <div>
-                              <Link
-                                href={`/app-routes/products/${priceChange.product_id}`}
-                                className="font-medium text-indigo-600 hover:text-indigo-800 hover:underline"
-                                target="_blank"
-                              >
-                                {priceChange.products.name}
-                              </Link>
-                              <p className="text-sm text-gray-500">
-                                {priceChange.integrations?.name || 'Unknown integration'}
-                              </p>
-                            </div>
-                            <div className="text-right">
-                              <div className={`font-medium ${(priceChange.price_change_percentage || 0) > 0 ? 'text-green-600' : 'text-red-600'}`}>
-                                {(priceChange.price_change_percentage || 0) > 0 ? '+' : ''}{(priceChange.price_change_percentage || 0).toFixed(2)}%
-                              </div>
-                              <div className="text-sm text-gray-500">
-                                {formatCurrency(priceChange.old_our_wholesale_price || 0)} → {formatCurrency(priceChange.new_our_wholesale_price || 0)}
-                              </div>
-                            </div>
-                          </div>
-                          <div className="text-xs text-gray-400 mt-1">
-                            {new Date(priceChange.changed_at).toLocaleString()}
-                          </div>
-                        </div>
-                      ))
-                    ) : (
-                      <div className="text-center py-8 text-gray-500">No recent wholesale price changes</div>
-                    )}
-                  </div>
-                </DialogContent>
-              </Dialog>
-            </div>
-          </CardHeader>
-          <CardContent>
-            {(activity.latestOurWholesalePriceChanges || []).length === 0 ? (
-              <div className="text-center py-4 text-gray-500">
-                <p>No recent wholesale price changes</p>
-              </div>
-            ) : (
-              <div className="space-y-4">
-                {(activity.latestOurWholesalePriceChanges || []).map((priceChange) => (
-                  <div key={priceChange.id} className="border-b pb-3 last:border-0">
-                    <div className="flex justify-between items-start">
-                      <div>
-                        <Link
-                          href={`/app-routes/products/${priceChange.product_id}`}
-                          className="font-medium text-indigo-600 hover:text-indigo-800 hover:underline"
-                        >
-                          {priceChange.products.name}
-                        </Link>
-                        <p className="text-sm text-gray-500">
-                          {priceChange.integrations?.name || 'Unknown integration'}
-                        </p>
-                      </div>
-                      <div className="text-right">
-                        <div className={`font-medium ${(priceChange.price_change_percentage || 0) > 0 ? 'text-green-600' : 'text-red-600'}`}>
-                          {(priceChange.price_change_percentage || 0) > 0 ? '+' : ''}{(priceChange.price_change_percentage || 0).toFixed(2)}%
-                        </div>
-                        <div className="text-sm text-gray-500">
-                          {formatCurrency(priceChange.old_our_wholesale_price || 0)} → {formatCurrency(priceChange.new_our_wholesale_price || 0)}
-                        </div>
-                      </div>
-                    </div>
-                    <div className="text-xs text-gray-400 mt-1">
-                      {new Date(priceChange.changed_at).toLocaleString()}
-                    </div>
-                  </div>
-                ))}
-              </div>
-            )}
-          </CardContent>
-        </Card>
-      </div>
-
-      {/* Third row for other content */}
-      <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
-        {/* Recent Products */}
-        <Card>
-          <CardHeader>
-            <div className="flex justify-between items-center">
-              <CardTitle>Recently Added Products</CardTitle>
-              <Dialog>
-                <DialogTrigger asChild>
-                  <Button variant="outline" size="sm" onClick={fetchModalData}>
-                    See more
-                  </Button>
-                </DialogTrigger>
-                <DialogContent className="w-[50vw] !max-w-none max-h-[80vh]">
-                  <DialogHeader>
-                    <DialogTitle>Recently Added Products (Latest 50)</DialogTitle>
-                    <DialogDescription>
-                      View the latest 50 products that have been added to your catalog.
-                    </DialogDescription>
-                  </DialogHeader>
-                  <div className="overflow-y-auto max-h-[60vh] space-y-3 pr-4">
-                    {isLoadingModal ? (
-                      <div className="text-center py-8">Loading...</div>
-                    ) : modalData?.latestProducts ? (
-                      modalData.latestProducts.map((product) => (
-                        <div key={product.id} className="border-b pb-3 last:border-0">
-                          <Link
-                            href={`/app-routes/products/${product.id}`}
-                            className="font-medium text-indigo-600 hover:text-indigo-800 hover:underline"
-                          >
-                            {product.name}
-                          </Link>
-                          <p className="text-sm text-gray-500">
-                            {product.brands?.name || 'No brand'}
-                          </p>
-                          <div className="text-xs text-gray-400">
-                            {new Date(product.created_at).toLocaleString()}
-                          </div>
-                        </div>
-                      ))
-                    ) : (
-                      <div className="text-center py-8 text-gray-500">No products found</div>
-                    )}
-                  </div>
-                </DialogContent>
-              </Dialog>
-            </div>
-          </CardHeader>
-          <CardContent>
-            {activity.latestProducts.length === 0 ? (
-              <div className="text-center py-4 text-gray-500">
-                <p>No recently added products</p>
-              </div>
-            ) : (
-              <div className="space-y-4">
-                {activity.latestProducts.map((product) => (
-                  <div key={product.id} className="border-b pb-3 last:border-0">
-                    <div className="flex justify-between items-start">
-                      <div>
-                        <Link 
-                          href={`/app-routes/products/${product.id}`}
-                          className="font-medium text-indigo-600 hover:text-indigo-800 hover:underline"
-                        >
-                          {product.name}
-                        </Link>
-                        <p className="text-sm text-gray-500">
-                          {product.brands?.name || product.brand || 'No brand'}
-                        </p>
-                      </div>
-                      {product.our_price && (
-                        <div className="text-right font-medium">
-                          {formatCurrency(product.our_price)}
-                        </div>
-                      )}
-                    </div>
-                    <div className="text-xs text-gray-400 mt-1">
-                      {new Date(product.created_at).toLocaleString()}
-                    </div>
-                  </div>
-                ))}
-              </div>
-            )}
-          </CardContent>
-        </Card>
-
-        {/* Recent Stock Changes */}
-        <Card>
-          <CardHeader>
-            <div className="flex justify-between items-center">
-              <CardTitle>Recent Stock Changes</CardTitle>
-              <Dialog>
-                <DialogTrigger asChild>
-                  <Button variant="outline" size="sm" onClick={fetchModalData}>
-                    See more
-                  </Button>
-                </DialogTrigger>
-                <DialogContent className="w-[50vw] !max-w-none max-h-[80vh]">
-                  <DialogHeader>
-                    <DialogTitle>Recent Stock Changes (Latest 50)</DialogTitle>
-                    <DialogDescription>
-                      View the latest 50 stock quantity changes from your competitors.
-                    </DialogDescription>
-                  </DialogHeader>
-                  <div className="overflow-y-auto max-h-[60vh] space-y-3 pr-4">
-                    {isLoadingModal ? (
-                      <div className="text-center py-8">Loading...</div>
-                    ) : modalData?.latestStockChanges ? (
-                      modalData.latestStockChanges.map((stockChange) => (
-                        <div key={stockChange.id} className="border-b pb-3 last:border-0">
-                          {/* Row 1: Product name + Stock badge */}
-                          <div className="flex justify-between items-start">
-                            <Link
-                              href={`/app-routes/products/${stockChange.product_id}`}
-                              className="font-medium text-indigo-600 hover:text-indigo-800 hover:underline"
-                            >
-                              {stockChange.products.name}
-                            </Link>
-                            <StockBadgeCompact
-                              stockQuantity={stockChange.new_stock_quantity}
-                              stockStatus={stockChange.new_stock_status}
-                            />
-                          </div>
-
-                          {/* Row 2: Competitor name + Stock change quantity */}
-                          <div className="flex justify-between items-center">
-                            <p className="text-sm text-gray-500">
-                              {stockChange.competitors.name}
-                            </p>
-                            <div className={`font-medium ${(stockChange.stock_change_quantity || 0) > 0 ? 'text-green-600' : 'text-red-600'}`}>
-                              {(stockChange.stock_change_quantity || 0) > 0 ? '+' : ''}{stockChange.stock_change_quantity || 0}
-                            </div>
-                          </div>
-
-                          {/* Row 3: Date + Old → New quantity */}
-                          <div className="flex justify-between items-center">
-                            <div className="text-xs text-gray-400">
-                              {new Date(stockChange.changed_at).toLocaleString()}
-                            </div>
-                            <div className="text-sm text-gray-500">
-                              {stockChange.old_stock_quantity || 0} → {stockChange.new_stock_quantity || 0}
-                            </div>
-                          </div>
-                        </div>
-                      ))
-                    ) : (
-                      <div className="text-center py-8 text-gray-500">No stock changes found</div>
-                    )}
-                  </div>
-                </DialogContent>
-              </Dialog>
-            </div>
-          </CardHeader>
-          <CardContent>
-            {(activity.latestStockChanges || []).length === 0 ? (
-              <div className="text-center py-4 text-gray-500">
-                <p>No recent stock changes</p>
-              </div>
-            ) : (
-              <div className="space-y-4">
-                {(activity.latestStockChanges || []).map((stockChange) => (
-                  <div key={stockChange.id} className="border-b pb-3 last:border-0">
-                    {/* Row 1: Product name + Stock badge */}
-                    <div className="flex justify-between items-start">
-                      <Link
-                        href={`/app-routes/products/${stockChange.product_id}`}
-                        className="font-medium text-indigo-600 hover:text-indigo-800 hover:underline"
-                      >
-                        {stockChange.products.name}
-                      </Link>
-                      <StockBadgeCompact
-                        stockQuantity={stockChange.new_stock_quantity}
-                        stockStatus={stockChange.new_stock_status}
-                      />
-                    </div>
-
-                    {/* Row 2: Competitor name + Stock change quantity */}
-                    <div className="flex justify-between items-center">
-                      <p className="text-sm text-gray-500">
-                        {stockChange.competitors.name}
-                      </p>
-                      <div className={`font-medium ${(stockChange.stock_change_quantity || 0) > 0 ? 'text-green-600' : 'text-red-600'}`}>
-                        {(stockChange.stock_change_quantity || 0) > 0 ? '+' : ''}{stockChange.stock_change_quantity || 0}
-                      </div>
-                    </div>
-
-                    {/* Row 3: Date + Old → New quantity */}
-                    <div className="flex justify-between items-center">
-                      <div className="text-xs text-gray-400">
-                        {new Date(stockChange.changed_at).toLocaleString()}
-                      </div>
-                      <div className="text-sm text-gray-500">
-                        {stockChange.old_stock_quantity || 0} → {stockChange.new_stock_quantity || 0}
-                      </div>
-                    </div>
-                  </div>
-                ))}
-              </div>
-            )}
-          </CardContent>
-        </Card>
-
-
-      </div>
+          </ActivityCard>
+        </div>
+      )}
     </div>
   );
 };

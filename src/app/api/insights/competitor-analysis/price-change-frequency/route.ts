@@ -35,6 +35,7 @@ export async function GET(request: NextRequest) {
     // Parse query parameters
     const url = new URL(request.url);
     const days = parseInt(url.searchParams.get('days') || '7'); // Changed from 30 to 7 days default
+    if (!Number.isInteger(days) || days < 1 || days > 9999) return NextResponse.json({ error: 'Invalid period' }, { status: 400 });
     const competitorIds = url.searchParams.get('competitor_ids');
 
     console.time('api-competitor-analysis-price-change-frequency');
@@ -54,7 +55,7 @@ export async function GET(request: NextRequest) {
     }
 
     // Call the database function
-    const { data: frequencyData, error } = await supabase.rpc('get_competitor_price_change_frequency', {
+    const { data: frequencyData, error } = await supabase.rpc('insight_price_change_frequency', {
       p_user_id: userId,
       p_days: days,
       p_competitor_ids: competitorIdsArray
@@ -70,21 +71,14 @@ export async function GET(request: NextRequest) {
 
     console.timeEnd('api-competitor-analysis-price-change-frequency');
 
-    // Calculate summary statistics
-    const totalPriceChanges = frequencyData?.reduce((sum: number, competitor: PriceChangeFrequencyData) =>
-      sum + (competitor.total_price_changes || 0), 0) || 0;
-
-    const mostActiveCompetitor = frequencyData?.reduce((prev: PriceChangeFrequencyData | null, current: PriceChangeFrequencyData) =>
-      (current.total_price_changes > (prev?.total_price_changes || 0)) ? current : prev, null);
-
-    const avgChangesPerCompetitor = frequencyData?.length > 0
-      ? frequencyData.reduce((sum: number, competitor: PriceChangeFrequencyData) =>
-          sum + (competitor.total_price_changes || 0), 0) / frequencyData.length
-      : 0;
+    const competitors: PriceChangeFrequencyData[] = frequencyData.filter((row: PriceChangeFrequencyData) => !row.is_integration);
+    const totalPriceChanges = competitors.reduce((sum, row) => sum + row.total_price_changes, 0);
+    const mostActiveCompetitor = competitors[0];
+    const avgChangesPerCompetitor = competitors.length ? totalPriceChanges / competitors.length : 0;
 
     // Calculate most common day across all competitors
     const dayFrequency: { [key: string]: number } = {};
-    frequencyData?.forEach((competitor: PriceChangeFrequencyData) => {
+    competitors.forEach((competitor: PriceChangeFrequencyData) => {
       if (competitor.most_active_day && competitor.most_active_day !== 'Unknown') {
         dayFrequency[competitor.most_active_day] = (dayFrequency[competitor.most_active_day] || 0) + 1;
       }
@@ -96,7 +90,7 @@ export async function GET(request: NextRequest) {
     return NextResponse.json({
       data: frequencyData || [],
       summary: {
-        totalCompetitors: frequencyData?.length || 0,
+        totalCompetitors: competitors.length,
         totalPriceChanges,
         avgChangesPerCompetitor: Math.round(avgChangesPerCompetitor * 100) / 100,
         mostActiveCompetitor: mostActiveCompetitor?.competitor_name || null,

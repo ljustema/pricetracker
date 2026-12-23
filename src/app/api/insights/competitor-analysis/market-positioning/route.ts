@@ -22,17 +22,13 @@ export async function GET(request: NextRequest) {
     // Parse query parameters
     const url = new URL(request.url);
     const brandFilter = url.searchParams.get('brand_filter');
-    const startDate = url.searchParams.get('start_date');
-    const endDate = url.searchParams.get('end_date');
 
     console.time('api-competitor-analysis-market-positioning');
 
     // Call the database function
-    const { data: positioningData, error } = await supabase.rpc('get_market_positioning_overview', {
+    const { data: market, error } = await supabase.rpc('insight_current_market', {
       p_user_id: userId,
-      p_brand_filter: brandFilter || null,
-      p_start_date: startDate || null,
-      p_end_date: endDate || null
+      p_brand_filter: brandFilter || null
     });
 
     if (error) {
@@ -45,11 +41,11 @@ export async function GET(request: NextRequest) {
 
     console.timeEnd('api-competitor-analysis-market-positioning');
 
-    // The function returns a single row with overview data
-    const overview = positioningData?.[0] || {};
-
+    const overview = market.overview;
     return NextResponse.json({
       data: overview,
+      comparison: market.comparison,
+      pressure: market.pressure,
       insights: {
         competitiveStrength: overview.competitive_percentage >= 60 ? 'Strong' : 
                             overview.competitive_percentage >= 40 ? 'Moderate' : 'Weak',

@@ -1,3 +1,4 @@
+import { readTrends } from '../trends';
 import { NextRequest, NextResponse } from 'next/server';
 import { getServerSession } from 'next-auth';
 import { authOptions } from '@/lib/auth/options';
@@ -49,6 +50,9 @@ export async function GET(request: NextRequest) {
     // Parse query parameters
     const startDate = searchParams.get('start_date') || new Date(Date.now() - 30 * 24 * 60 * 60 * 1000).toISOString().split('T')[0];
     const endDate = searchParams.get('end_date') || new Date().toISOString().split('T')[0];
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(startDate) || !/^\d{4}-\d{2}-\d{2}$/.test(endDate) || startDate > endDate) {
+      return NextResponse.json({ error: 'Invalid date range' }, { status: 400 });
+    }
     const brandFilter = searchParams.get('brand_filter') || null;
 
     const timerLabel = `api-brand-analysis-price-trends-${Date.now()}`;
@@ -57,7 +61,7 @@ export async function GET(request: NextRequest) {
     const supabase = createSupabaseAdminClient();
 
     // Call the database function to get brand price trends
-    const { data, error } = await supabase.rpc('get_price_competitiveness_trends', {
+    const data = await readTrends<BrandPriceTrendDataRow>(supabase, {
       p_user_id: userId,
       p_start_date: startDate,
       p_end_date: endDate,
@@ -65,18 +69,10 @@ export async function GET(request: NextRequest) {
       p_brand_filter: brandFilter
     });
 
-    if (error) {
-      console.error('Database error:', error);
-      return NextResponse.json(
-        { error: 'Failed to fetch brand price trends data', details: error.message },
-        { status: 500 }
-      );
-    }
-
     console.timeEnd(timerLabel);
 
     // Transform the data for the frontend
-    const transformedData: BrandPriceTrendData[] = (data || []).map((row: BrandPriceTrendDataRow) => ({
+    const transformedData: BrandPriceTrendData[] = data.map((row: BrandPriceTrendDataRow) => ({
       snapshot_date: row.snapshot_date,
       brand_name: row.brand_filter, // Use brand_filter from database
       total_products: row.total_products,

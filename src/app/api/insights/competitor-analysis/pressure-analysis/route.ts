@@ -32,18 +32,18 @@ export async function GET(request: NextRequest) {
     // Parse query parameters
     const url = new URL(request.url);
     const brandFilter = url.searchParams.get('brand_filter');
-    const startDate = url.searchParams.get('start_date');
-    const endDate = url.searchParams.get('end_date');
 
     console.time('api-competitor-analysis-pressure');
 
-    // Call the database function
-    const { data: pressureData, error } = await supabase.rpc('get_competitor_pressure_analysis', {
-      p_user_id: userId,
-      p_brand_filter: brandFilter || null,
-      p_start_date: startDate || null,
-      p_end_date: endDate || null
-    });
+    const start = url.searchParams.get('start_date');
+    const end = url.searchParams.get('end_date');
+    // Keep explicit history queries on the event-based path.
+    const historical = Boolean(start || end);
+    const { data: market, error } = historical
+      ? await supabase.rpc('get_competitor_pressure_analysis', {
+          p_user_id: userId, p_brand_filter: brandFilter || null, p_start_date: start, p_end_date: end
+        })
+      : await supabase.rpc('insight_current_market', { p_user_id: userId, p_brand_filter: brandFilter || null });
 
     if (error) {
       console.error('Error fetching competitor pressure data:', error);
@@ -55,17 +55,18 @@ export async function GET(request: NextRequest) {
 
     console.timeEnd('api-competitor-analysis-pressure');
 
-    // Calculate summary statistics
-    const totalProductsWithLowestPrice = pressureData?.reduce((sum: number, competitor: CompetitorPressureData) =>
-      sum + (competitor.products_where_lowest || 0), 0) || 0;
+    const pressureData: CompetitorPressureData[] = historical ? market : market.pressure;
+    const competitors = pressureData.filter((row: CompetitorPressureData) => !row.is_integration);
+    // Ties count for each shop. Count distinct matched products in the summary.
+    const totalProductsWithLowestPrice = historical ? null : market.overview.products_with_competitor_data;
 
-    const mostDominantCompetitor = pressureData?.reduce((prev: CompetitorPressureData | null, current: CompetitorPressureData) =>
+    const mostDominantCompetitor = competitors.reduce((prev: CompetitorPressureData | null, current: CompetitorPressureData) =>
       (current.products_where_lowest > (prev?.products_where_lowest || 0)) ? current : prev, null);
 
     return NextResponse.json({
       data: pressureData || [],
       summary: {
-        totalCompetitors: pressureData?.length || 0,
+        totalCompetitors: competitors.length,
         totalProductsWithLowestPrice,
         mostDominantCompetitor: mostDominantCompetitor?.competitor_name || null,
         mostDominantCompetitorProducts: mostDominantCompetitor?.products_where_lowest || 0,

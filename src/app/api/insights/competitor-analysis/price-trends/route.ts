@@ -1,3 +1,4 @@
+import { readTrends } from '../../brand-analysis/trends';
 import { NextRequest, NextResponse } from 'next/server';
 import { getServerSession } from 'next-auth';
 import { authOptions } from '@/lib/auth/options';
@@ -52,12 +53,15 @@ export async function GET(request: NextRequest) {
     const startDate = searchParams.get('start_date') || new Date(Date.now() - 30 * 24 * 60 * 60 * 1000).toISOString().split('T')[0];
     const endDate = searchParams.get('end_date') || new Date().toISOString().split('T')[0];
     const competitorId = searchParams.get('competitor_id') || null;
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(startDate) || !/^\d{4}-\d{2}-\d{2}$/.test(endDate) || startDate > endDate) {
+      return NextResponse.json({ error: 'Invalid date range' }, { status: 400 });
+    }
     const brandFilter = searchParams.get('brand_filter') || null;
 
     const supabase = createSupabaseAdminClient();
 
     // Call the database function to get price trends
-    const { data, error } = await supabase.rpc('get_price_competitiveness_trends', {
+    const data = await readTrends<PriceTrendDataRow>(supabase, {
       p_user_id: userId,
       p_start_date: startDate,
       p_end_date: endDate,
@@ -65,16 +69,8 @@ export async function GET(request: NextRequest) {
       p_brand_filter: brandFilter
     });
 
-    if (error) {
-      console.error('Database error:', error);
-      return NextResponse.json(
-        { error: 'Failed to fetch price trends data' },
-        { status: 500 }
-      );
-    }
-
     // Transform the data for the frontend
-    const transformedData: PriceTrendData[] = (data || []).map((row: PriceTrendDataRow) => ({
+    const transformedData: PriceTrendData[] = data.map((row: PriceTrendDataRow) => ({
       snapshot_date: row.snapshot_date,
       competitor_id: row.competitor_id,
       competitor_name: row.competitor_name,

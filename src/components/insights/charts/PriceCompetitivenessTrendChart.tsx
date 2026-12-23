@@ -117,7 +117,7 @@ const CustomDeltaTooltip = ({ active, payload, label }: TooltipProps<number, str
                 <span className="text-sm">
                   {entry.name}:
                   <span className={`ml-1 ${isPositive ? 'text-green-600' : isNegative ? 'text-red-600' : 'text-gray-600'}`}>
-                    {isPositive ? '+' : ''}{value.toFixed(2)}%
+                    {isPositive ? '+' : ''}{value.toFixed(2)} pp
                   </span>
                 </span>
               </div>
@@ -125,7 +125,7 @@ const CustomDeltaTooltip = ({ active, payload, label }: TooltipProps<number, str
           })}
         </div>
         <div className="text-xs text-gray-500 mt-2">
-          Day-over-day change
+          Change since the previous snapshot
         </div>
       </div>
     );
@@ -156,6 +156,13 @@ const PriceCompetitivenessTrendChart: React.FC<PriceCompetitivenessTrendChartPro
 
   // Fetch trend data
   useEffect(() => {
+    const controller = new AbortController();
+    const { signal } = controller;
+    if (!startDate || !endDate || startDate > endDate) {
+      setError('Choose a valid date range.');
+      setIsLoading(false);
+      return;
+    }
     const fetchTrendData = async () => {
       setIsLoading(true);
       setError(null);
@@ -169,15 +176,16 @@ const PriceCompetitivenessTrendChart: React.FC<PriceCompetitivenessTrendChartPro
           params.append('competitor_id', selectedCompetitor);
         }
 
-        const response = await fetch(`/api/insights/competitor-analysis/price-trends?${params}`);
+        const response = await fetch(`/api/insights/competitor-analysis/price-trends?${params}`, { signal });
         
         if (!response.ok) {
           throw new Error('Failed to fetch price trend data');
         }
 
         const result = await response.json();
-        setTrendData(result.data || []);
+        if (!signal.aborted) setTrendData(result.data || []);
       } catch (err) {
+        if (signal.aborted) return;
         console.error('Error fetching price trend data:', err);
         setError('Failed to load price competitiveness trend data');
         toast({
@@ -186,11 +194,12 @@ const PriceCompetitivenessTrendChart: React.FC<PriceCompetitivenessTrendChartPro
           variant: "destructive",
         });
       } finally {
-        setIsLoading(false);
+        if (!signal.aborted) setIsLoading(false);
       }
     };
 
     fetchTrendData();
+    return () => controller.abort();
   }, [startDate, endDate, selectedCompetitor, toast]);
 
   // Format data for the chart
@@ -240,21 +249,9 @@ const PriceCompetitivenessTrendChart: React.FC<PriceCompetitivenessTrendChartPro
     }
   });
 
-  // Calculate delta data (day-over-day changes)
-  const deltaData = chartData.map((item, index) => {
-    if (index === 0) {
-      return {
-        date: item.date,
-        cheapestDelta: 0,
-        samePriceDelta: combineSamePrice ? 0 : 0, // Hide in combined view
-        moreExpensiveDelta: 0,
-        zeroLine: 0, // Reference line at 0
-        total_products: item.total_products,
-        competitor_name: item.competitor_name
-      };
-    }
-
-    const prevItem = chartData[index - 1];
+  // The first observation has no preceding value to compare against.
+  const deltaData = chartData.slice(1).map((item, index) => {
+    const prevItem = chartData[index];
     return {
       date: item.date,
       cheapestDelta: Number((item.cheapest - prevItem.cheapest).toFixed(2)),
@@ -364,6 +361,7 @@ const PriceCompetitivenessTrendChart: React.FC<PriceCompetitivenessTrendChartPro
           </div>
         ) : (
           <div className="space-y-6">
+            <p className="text-sm text-gray-500">Latest snapshot in range · {chartData[chartData.length - 1].date} · {chartData[chartData.length - 1].total_products} matched products</p>
             {/* Stacked Area Chart */}
             <div className="w-full h-[300px]">
               <h4 className="text-sm font-medium mb-2">Price Competitiveness Distribution</h4>
@@ -408,7 +406,7 @@ const PriceCompetitivenessTrendChart: React.FC<PriceCompetitivenessTrendChartPro
                     name={combineSamePrice ? "We're Cheapest/Same Price" : "We're Cheapest"}
                     stroke="#10b981"
                     fill="#10b981"
-                    fillOpacity={0.8}
+                    dot={chartData.length === 1} fillOpacity={0.8}
                   />
                   {!combineSamePrice && (
                     <Area
@@ -418,7 +416,7 @@ const PriceCompetitivenessTrendChart: React.FC<PriceCompetitivenessTrendChartPro
                       name="Same Price"
                       stroke="#6b7280"
                       fill="#6b7280"
-                      fillOpacity={0.8}
+                      dot={chartData.length === 1} fillOpacity={0.8}
                     />
                   )}
                   <Area
@@ -428,15 +426,15 @@ const PriceCompetitivenessTrendChart: React.FC<PriceCompetitivenessTrendChartPro
                     name="We're More Expensive"
                     stroke="#ef4444"
                     fill="#ef4444"
-                    fillOpacity={0.8}
+                    dot={chartData.length === 1} fillOpacity={0.8}
                   />
                 </AreaChart>
               </ResponsiveContainer>
             </div>
 
             {/* Delta Chart */}
-            <div className="w-full h-[200px]">
-              <h4 className="text-sm font-medium mb-2">Daily Changes (Δ)</h4>
+            {deltaData.length > 0 && (<div className="w-full h-[200px]">
+              <h4 className="text-sm font-medium mb-2">Change since the previous snapshot (percentage points)</h4>
               <ResponsiveContainer width="100%" height="100%">
                 <LineChart
                   data={deltaData}
@@ -459,7 +457,7 @@ const PriceCompetitivenessTrendChart: React.FC<PriceCompetitivenessTrendChartPro
                     }}
                   />
                   <YAxis
-                    tickFormatter={(value) => `${value > 0 ? '+' : ''}${value}%`}
+                    tickFormatter={(value) => `${value > 0 ? '+' : ''}${value} pp`}
                   />
                   <Tooltip content={<CustomDeltaTooltip />} />
                   <Legend />
@@ -505,7 +503,7 @@ const PriceCompetitivenessTrendChart: React.FC<PriceCompetitivenessTrendChartPro
                   />
                 </LineChart>
               </ResponsiveContainer>
-            </div>
+            </div>)}
           </div>
         )}
       </CardContent>

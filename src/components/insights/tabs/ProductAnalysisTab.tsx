@@ -2,7 +2,7 @@
 
 import React, { useState, useEffect } from 'react';
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from '@/components/ui/card';
-import { useToast } from '@/components/ui/use-toast';
+import { Button } from '@/components/ui/button';
 import { formatCurrency, formatPercentage, formatNumber, formatDate } from '@/lib/utils/format';
 import {
   BarChart,
@@ -15,15 +15,15 @@ import {
   ResponsiveContainer,
   PieChart,
   Pie,
-  Cell,
-  LineChart as _LineChart,
-  Line as _Line
+  Cell
 } from 'recharts';
 
 // Types for product analysis data
 interface ProductTrend {
   product_id: string;
   product_name: string;
+  competitor_name: string;
+  currency_code: string;
   total_changes: number;
   total_percentage_change: number;
   avg_percentage_change: number;
@@ -37,6 +37,7 @@ interface ProductTrend {
 interface ProductSensitivity {
   product_id: string;
   product_name: string;
+  currency_code: string;
   our_price: number | null;
   count: number;
 }
@@ -47,7 +48,7 @@ interface ProductMatchingStatus {
   unmatched_products: number;
   matching_percentage: number;
   brand_matching: {
-    brand_id: string;
+    brand_id: string | null;
     brand_name: string;
     total_products: number;
     matched_products: number;
@@ -57,25 +58,25 @@ interface ProductMatchingStatus {
 }
 
 // Custom tooltip for trends chart
-const TrendsTooltip = ({ active, payload }: { active?: boolean; payload?: Array<{ payload: { product_name: string; overall_change_percentage: number; first_price: number; last_price: number; total_changes: number; last_changed_at: string } }> }) => {
+const TrendsTooltip = ({ active, payload }: { active?: boolean; payload?: Array<{ payload: ProductTrend }> }) => {
   if (active && payload && payload.length) {
     const data = payload[0].payload;
     return (
       <div className="bg-white p-3 border border-gray-200 shadow-sm rounded-md">
         <p className="font-medium">{data.product_name}</p>
         <p className="text-sm">
-          Overall Change: <span className={data.overall_change_percentage > 0 ? 'text-red-500' : 'text-green-500'}>
+          {data.competitor_name} · Net Change: <span className={data.overall_change_percentage > 0 ? 'text-red-500' : 'text-green-500'}>
             {formatPercentage(data.overall_change_percentage)}
           </span>
         </p>
         <p className="text-sm">
-          First Price: {formatCurrency(data.first_price)}
+          First Price: {formatCurrency(data.first_price, data.currency_code)}
         </p>
         <p className="text-sm">
-          Last Price: {formatCurrency(data.last_price)}
+          Last Price: {formatCurrency(data.last_price, data.currency_code)}
         </p>
         <p className="text-sm">
-          Total Changes: {formatNumber(data.total_changes)}
+          Changes at this store: {formatNumber(data.total_changes)}
         </p>
         <p className="text-sm">
           Last Changed: {formatDate(new Date(data.last_changed_at))}
@@ -87,7 +88,7 @@ const TrendsTooltip = ({ active, payload }: { active?: boolean; payload?: Array<
 };
 
 // Custom tooltip for sensitivity chart
-const SensitivityTooltip = ({ active, payload }: { active?: boolean; payload?: Array<{ payload: { product_name: string; count: number; our_price?: number } }> }) => {
+const SensitivityTooltip = ({ active, payload }: { active?: boolean; payload?: Array<{ payload: ProductSensitivity }> }) => {
   if (active && payload && payload.length) {
     const data = payload[0].payload;
     return (
@@ -96,9 +97,9 @@ const SensitivityTooltip = ({ active, payload }: { active?: boolean; payload?: A
         <p className="text-sm">
           Price Changes: {formatNumber(data.count)}
         </p>
-        {data.our_price && (
+        {data.our_price != null && (
           <p className="text-sm">
-            Our Price: {formatCurrency(data.our_price)}
+            Our Price: {formatCurrency(data.our_price, data.currency_code)}
           </p>
         )}
       </div>
@@ -107,76 +108,57 @@ const SensitivityTooltip = ({ active, payload }: { active?: boolean; payload?: A
   return null;
 };
 
-// Colors for charts
-const _COLORS = ['#8884d8', '#82ca9d', '#ffc658', '#ff8042', '#0088fe', '#00C49F', '#FFBB28', '#FF8042'];
-const MATCHING_COLORS = ['#10b981', '#ef4444']; // Green for matched, red for unmatched
+function axisLabel(name: string) {
+  return name?.length > 20 ? name.slice(0, 19) + '…' : name;
+}
+
+const MATCHING_COLORS = ['#10b981', '#ef4444'];
+
+function exportBrands(rows: ProductMatchingStatus['brand_matching']) {
+  const csv = [
+    'Brand,Our Products,Matched,Unmatched,Matched %',
+    ...rows.map(row => {
+      const brand = row.brand_name.replace(/[\r\n]+/g, ' ').replace(/^(?=\s*[=+@-])/, "'").replace(/"/g, '""');
+      return ['"' + brand + '"', row.total_products, row.matched_products, row.unmatched_products,
+        row.matching_percentage].join(',');
+    }),
+  ].join('\r\n');
+  const link = document.createElement('a');
+  link.href = URL.createObjectURL(new Blob(['\uFEFF', csv], { type: 'text/csv;charset=utf-8' }));
+  link.download = 'product-matching-by-brand.csv';
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+}
+
+type PriceReport = { days: number; trends: ProductTrend[]; products: ProductSensitivity[] };
 
 const ProductAnalysisTab: React.FC = () => {
-  const [trendsData, setTrendsData] = useState<{ days: number; trends: ProductTrend[] } | null>(null);
-  const [sensitivityData, setSensitivityData] = useState<{ days: number; products: ProductSensitivity[] } | null>(null);
-  const [matchingStatusData, setMatchingStatusData] = useState<ProductMatchingStatus | null>(null);
-  const [isLoading, setIsLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
+  const [prices, setPrices] = useState<PriceReport | null>();
+  const [matchingStatusData, setMatchingStatusData] = useState<ProductMatchingStatus | null>();
 
-  const { toast } = useToast();
-
-  // Fetch product analysis data
   useEffect(() => {
-    const fetchData = async () => {
+    const controller = new AbortController();
+    async function load<T>(path: string, setData: (data: T | null) => void) {
       try {
-        setIsLoading(true);
-        setError(null);
-
-        // Fetch trends data
-        const trendsResponse = await fetch('/api/insights/products/trends?days=30&limit=10');
-        if (!trendsResponse.ok) {
-          throw new Error(`Failed to fetch trends data: ${trendsResponse.statusText}`);
-        }
-        const trendsData = await trendsResponse.json();
-
-        // Fetch sensitivity data
-        const sensitivityResponse = await fetch('/api/insights/products/sensitivity?days=30&limit=10');
-        if (!sensitivityResponse.ok) {
-          throw new Error(`Failed to fetch sensitivity data: ${sensitivityResponse.statusText}`);
-        }
-        const sensitivityData = await sensitivityResponse.json();
-
-        // Fetch matching status data
-        const matchingStatusResponse = await fetch('/api/insights/products/matching-status');
-        if (!matchingStatusResponse.ok) {
-          throw new Error(`Failed to fetch matching status data: ${matchingStatusResponse.statusText}`);
-        }
-        const matchingStatusData = await matchingStatusResponse.json();
-
-        // Update state with fetched data
-        setTrendsData(trendsData);
-        setSensitivityData(sensitivityData);
-        setMatchingStatusData(matchingStatusData);
-      } catch (err) {
-        console.error('Error fetching product analysis data:', err);
-        setError(err instanceof Error ? err.message : 'Failed to fetch product analysis data');
-        toast({
-          title: 'Error',
-          description: 'Failed to load product analysis data',
-          variant: 'destructive',
-        });
-      } finally {
-        setIsLoading(false);
+        const response = await fetch('/api/insights/products/' + path, { signal: controller.signal });
+        if (!response.ok) throw new Error('Failed to load report');
+        setData(await response.json());
+      } catch {
+        if (!controller.signal.aborted) setData(null);
       }
-    };
+    }
+    void load<PriceReport>('trends?days=30&limit=10', setPrices);
+    void load<ProductMatchingStatus>('matching-status', setMatchingStatusData);
+    return () => controller.abort();
+  }, []);
 
-    fetchData();
-  }, [toast]);
-
-  if (isLoading) {
+  if (prices === undefined && matchingStatusData === undefined) {
     return <div className="text-center py-8">Loading product analysis data...</div>;
   }
 
-  if (error) {
-    return <div className="text-center py-8 text-red-500">Error: {error}</div>;
-  }
+  const topBrands = matchingStatusData?.brand_matching
+    .filter(brand => brand.brand_id && brand.total_products >= 3).slice(0, 10) ?? [];
 
-  // Prepare data for matching status pie chart
   const matchingStatusPieData = matchingStatusData ? [
     { name: 'Matched Products', value: matchingStatusData.matched_products },
     { name: 'Unmatched Products', value: matchingStatusData.unmatched_products }
@@ -190,37 +172,39 @@ const ProductAnalysisTab: React.FC = () => {
           <CardHeader>
             <CardTitle>Product Price Trends</CardTitle>
             <CardDescription>
-              Products with the most significant price changes in the last {trendsData?.days || 30} days
+              Largest net price changes for our products over {prices?.days || 30} days.
+              Each product shows the competitor with the largest change between its first and last prices.
             </CardDescription>
           </CardHeader>
           <CardContent>
-            {!trendsData || trendsData.trends.length === 0 ? (
+            {!prices || prices.trends.length === 0 ? (
               <div className="text-center py-8 text-gray-500">
-                <p>No price trends data available</p>
+                <p>{prices === undefined ? 'Loading...' : prices === null ? 'Could not load price trends.' : 'No net competitor price changes in this period.'}</p>
               </div>
             ) : (
               <div className="h-80">
                 <ResponsiveContainer width="100%" height="100%">
                   <BarChart
-                    data={trendsData.trends}
+                    data={prices.trends}
                     margin={{ top: 20, right: 30, left: 20, bottom: 60 }}
                   >
                     <CartesianGrid strokeDasharray="3 3" />
                     <XAxis
                       dataKey="product_name"
+                      tickFormatter={axisLabel}
                       angle={-45}
                       textAnchor="end"
                       height={70}
                     />
                     <YAxis
                       tickFormatter={(value) => `${value}%`}
-                      domain={['auto', 'auto']}
+                      domain={[(min: number) => Math.min(min, 0), (max: number) => Math.max(max, 0)]}
                     />
                     <Tooltip content={<TrendsTooltip />} />
                     <Legend />
                     <Bar
                       dataKey="overall_change_percentage"
-                      name="Overall Price Change (%)"
+                      name="Net Price Change (%)"
                       fill="#8884d8"
                     />
                   </BarChart>
@@ -233,31 +217,32 @@ const ProductAnalysisTab: React.FC = () => {
         {/* Price Sensitivity Card */}
         <Card>
           <CardHeader>
-            <CardTitle>Product Price Sensitivity</CardTitle>
+            <CardTitle>Product Price Change Frequency</CardTitle>
             <CardDescription>
-              Products with the most frequent price changes in the last {sensitivityData?.days || 30} days
+              Our products with the most competitor price changes in the last {prices?.days || 30} days, across all active competitors
             </CardDescription>
           </CardHeader>
           <CardContent>
-            {!sensitivityData || sensitivityData.products.length === 0 ? (
+            {!prices || prices.products.length === 0 ? (
               <div className="text-center py-8 text-gray-500">
-                <p>No price sensitivity data available</p>
+                <p>{prices === undefined ? 'Loading...' : prices === null ? 'Could not load price changes.' : 'No competitor price changes in this period.'}</p>
               </div>
             ) : (
               <div className="h-80">
                 <ResponsiveContainer width="100%" height="100%">
                   <BarChart
-                    data={sensitivityData.products}
+                    data={prices.products}
                     margin={{ top: 20, right: 30, left: 20, bottom: 60 }}
                   >
                     <CartesianGrid strokeDasharray="3 3" />
                     <XAxis
                       dataKey="product_name"
+                      tickFormatter={axisLabel}
                       angle={-45}
                       textAnchor="end"
                       height={70}
                     />
-                    <YAxis />
+                    <YAxis allowDecimals={false} />
                     <Tooltip content={<SensitivityTooltip />} />
                     <Legend />
                     <Bar
@@ -275,22 +260,30 @@ const ProductAnalysisTab: React.FC = () => {
         {/* Matching Status Card */}
         <Card>
           <CardHeader>
-            <CardTitle>Product Matching Status</CardTitle>
+            <div className="flex flex-wrap justify-between gap-2">
+              <CardTitle>Product Matching Status</CardTitle>
+              {matchingStatusData && matchingStatusData.brand_matching.length > 0 && (
+                <Button variant="outline" size="sm" onClick={() => exportBrands(matchingStatusData.brand_matching)}>
+                  Export all brands (CSV)
+                </Button>
+              )}
+            </div>
             <CardDescription>
-              Overview of matched vs. unmatched products across your catalog
+              A match requires a price verified in the last 72 hours at an active competitor.
+              Only active products with our own retail price are included.
             </CardDescription>
           </CardHeader>
           <CardContent>
             {!matchingStatusData ? (
               <div className="text-center py-8 text-gray-500">
-                <p>No matching status data available</p>
+                <p>{matchingStatusData === undefined ? 'Loading...' : 'Could not load matching status.'}</p>
               </div>
             ) : (
               <div className="space-y-8">
                 <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
                   <Card>
                     <CardHeader className="pb-2">
-                      <CardTitle className="text-sm font-medium">Total Products</CardTitle>
+                      <CardTitle className="text-sm font-medium">Our Products</CardTitle>
                     </CardHeader>
                     <CardContent>
                       <div className="text-2xl font-bold">{formatNumber(matchingStatusData.total_products)}</div>
@@ -314,62 +307,65 @@ const ProductAnalysisTab: React.FC = () => {
                   </Card>
                 </div>
 
-                <div className="grid grid-cols-1 md:grid-cols-2 gap-8">
-                  <div className="h-80">
-                    <ResponsiveContainer width="100%" height="100%">
-                      <PieChart>
-                        <Pie
-                          data={matchingStatusPieData}
-                          cx="50%"
-                          cy="50%"
-                          labelLine={false}
-                          outerRadius={80}
-                          fill="#8884d8"
-                          dataKey="value"
-                          nameKey="name"
-                          label={({ name, percent }) => `${name}: ${(percent * 100).toFixed(0)}%`}
-                        >
-                          {matchingStatusPieData.map((entry, index) => (
-                            <Cell key={`cell-${index}`} fill={MATCHING_COLORS[index % MATCHING_COLORS.length]} />
-                          ))}
-                        </Pie>
-                        <Tooltip />
-                        <Legend />
-                      </PieChart>
-                    </ResponsiveContainer>
-                  </div>
+                {matchingStatusData.total_products > 0 ? (
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-8">
+                    <div className="h-80">
+                      <ResponsiveContainer width="100%" height="100%">
+                        <PieChart>
+                          <Pie
+                            data={matchingStatusPieData}
+                            cx="50%"
+                            cy="50%"
+                            labelLine={false}
+                            outerRadius={80}
+                            fill="#8884d8"
+                            dataKey="value"
+                            nameKey="name"
+                            label={({ percent }) => formatPercentage(percent * 100, 1)}
+                          >
+                            {matchingStatusPieData.map((entry, index) => (
+                              <Cell key={`cell-${index}`} fill={MATCHING_COLORS[index % MATCHING_COLORS.length]} />
+                            ))}
+                          </Pie>
+                          <Tooltip />
+                          <Legend />
+                        </PieChart>
+                      </ResponsiveContainer>
+                    </div>
 
-                  <div className="h-80">
-                    <ResponsiveContainer width="100%" height="100%">
-                      <BarChart
-                        data={matchingStatusData.brand_matching
-                          .filter(brand => brand.total_products >= 3) // Only show brands with at least 3 products
-                          .sort((a, b) => b.matching_percentage - a.matching_percentage)
-                          .slice(0, 10)} // Show top 10 brands
-                        margin={{ top: 20, right: 30, left: 20, bottom: 60 }}
-                      >
-                        <CartesianGrid strokeDasharray="3 3" />
-                        <XAxis
-                          dataKey="brand_name"
-                          angle={-45}
-                          textAnchor="end"
-                          height={70}
-                        />
-                        <YAxis
-                          tickFormatter={(value) => `${value}%`}
-                          domain={[0, 100]}
-                        />
-                        <Tooltip />
-                        <Legend />
-                        <Bar
-                          dataKey="matching_percentage"
-                          name="Matching %"
-                          fill="#8884d8"
-                        />
-                      </BarChart>
-                    </ResponsiveContainer>
+                    <div className="h-80">
+                      <p className="text-sm text-muted-foreground">Top 10 brands by match rate, with at least 3 products</p>
+                      {topBrands.length > 0 ? (
+                        <ResponsiveContainer width="100%" height="95%">
+                          <BarChart
+                            data={topBrands}
+                            margin={{ top: 20, right: 30, left: 20, bottom: 60 }}
+                          >
+                            <CartesianGrid strokeDasharray="3 3" />
+                            <XAxis
+                              dataKey="brand_name"
+                              tickFormatter={axisLabel}
+                              angle={-45}
+                              textAnchor="end"
+                              height={70}
+                            />
+                            <YAxis
+                              tickFormatter={(value) => `${value}%`}
+                              domain={[0, 100]}
+                            />
+                            <Tooltip />
+                            <Legend />
+                            <Bar
+                              dataKey="matching_percentage"
+                              name="Matching %"
+                              fill="#8884d8"
+                            />
+                          </BarChart>
+                        </ResponsiveContainer>
+                      ) : <p>No brands with at least 3 products.</p>}
+                    </div>
                   </div>
-                </div>
+                ) : <p>No active products with a retail price.</p>}
               </div>
             )}
           </CardContent>

@@ -96,7 +96,7 @@ const BrandPricePressureSection: React.FC<BrandPricePressureSectionProps> = ({
             Price Pressure Analysis
           </CardTitle>
           <p className="text-sm text-gray-500 mt-1">
-            Brands experiencing high price volatility and competitive pressure
+            Competitor price changes over 0.1% in the last 30 days, for brands with at least three affected products.
           </p>
         </div>
         {showTopOnly && data.length > topCount && (
@@ -113,7 +113,7 @@ const BrandPricePressureSection: React.FC<BrandPricePressureSectionProps> = ({
       <CardContent>
         {displayData.length === 0 ? (
           <div className="text-center py-8 text-gray-500">
-            <p>No price pressure data available</p>
+            <p>No brands met the price change criteria.</p>
           </div>
         ) : (
           <div className="overflow-x-auto">

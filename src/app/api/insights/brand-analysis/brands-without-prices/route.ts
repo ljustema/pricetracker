@@ -1,3 +1,4 @@
+import { csvCell } from '../csv';
 import { NextRequest, NextResponse } from 'next/server';
 import { getServerSession } from 'next-auth';
 import { authOptions } from '@/lib/auth/options';
@@ -43,15 +44,16 @@ export async function GET(request: NextRequest) {
     const { searchParams } = new URL(request.url);
 
     // Parse query parameters
-    const minProducts = parseInt(searchParams.get('min_products') || '100');
+    const minProducts = parseInt(searchParams.get('min_products') || '50');
 
     console.time('api-brand-analysis-brands-without-prices');
 
     const supabase = createSupabaseAdminClient();
 
     // Call the database function to get brands without our prices
-    const { data, error } = await supabase.rpc('get_brands_without_our_prices', {
+    const { data: result, error } = await supabase.rpc('insight_brand_opportunities', {
       p_user_id: userId,
+      p_competitor_id: searchParams.get('competitor_id') || null,
       p_min_products: minProducts
     });
 
@@ -66,7 +68,7 @@ export async function GET(request: NextRequest) {
     console.timeEnd('api-brand-analysis-brands-without-prices');
 
     // Transform the data for the frontend
-    const transformedData: BrandsWithoutPricesData[] = (data || []).map((row: BrandsWithoutPricesDataRow) => ({
+    const transformedData: BrandsWithoutPricesData[] = result.opportunities.map((row: BrandsWithoutPricesDataRow) => ({
       brand_name: row.brand_name,
       competitor_product_count: row.competitor_product_count,
       competitor_count: row.competitor_count,
@@ -104,6 +106,8 @@ export async function GET(request: NextRequest) {
     return NextResponse.json({
       success: true,
       data: transformedData,
+      docking: result.docking,
+      trending: result.trending,
       summary,
       metadata: {
         min_products: minProducts,
@@ -130,13 +134,14 @@ export async function POST(request: NextRequest) {
 
     const userId = ensureUUID(session.user.id);
     const body = await request.json();
-    const { min_products = 100, format = 'csv' } = body;
+    const { min_products = 50, format = 'csv' } = body;
 
     const supabase = createSupabaseAdminClient();
 
     // Get the data for export
-    const { data, error } = await supabase.rpc('get_brands_without_our_prices', {
+    const { data: result, error } = await supabase.rpc('insight_brand_opportunities', {
       p_user_id: userId,
+      p_competitor_id: body.competitor_id || null,
       p_min_products: min_products
     });
 
@@ -148,6 +153,7 @@ export async function POST(request: NextRequest) {
       );
     }
 
+    const data = result.opportunities;
     if (format === 'csv') {
       // Convert to CSV format
       const headers = [
@@ -166,13 +172,13 @@ export async function POST(request: NextRequest) {
       const csvRows = [
         headers.join(','),
         ...(data || []).map((row: BrandsWithoutPricesDataRow) => [
-          `"${row.brand_name}"`,
+          csvCell(row.brand_name),
           row.competitor_product_count,
           row.competitor_count,
           parseFloat(row.avg_competitor_price || '0').toFixed(2),
           parseFloat(row.min_competitor_price || '0').toFixed(2),
           parseFloat(row.max_competitor_price || '0').toFixed(2),
-          parseFloat(row.avg_stock_level || '0').toFixed(2),
+          row.avg_stock_level == null ? '' : Number(row.avg_stock_level).toFixed(2),
           row.products_in_stock,
           row.products_out_of_stock,
           parseFloat(row.opportunity_score || '0').toFixed(2)

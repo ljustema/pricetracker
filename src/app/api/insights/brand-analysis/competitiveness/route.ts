@@ -53,9 +53,9 @@ export async function GET(request: NextRequest) {
     const supabase = createSupabaseAdminClient();
 
     // Call the database function to get brand competitiveness data
-    const { data, error } = await supabase.rpc('get_brand_price_competitiveness', {
+    const { data: market, error } = await supabase.rpc('insight_current_market', {
       p_user_id: userId,
-      p_competitor_id: competitorId
+      p_competitor_ids: competitorId ? [competitorId] : null
     });
 
     if (error) {
@@ -69,7 +69,7 @@ export async function GET(request: NextRequest) {
     console.timeEnd(timerLabel);
 
     // Transform the data for the frontend
-    const transformedData: BrandCompetitivenessData[] = (data || []).map((row: BrandCompetitivenessDataRow) => ({
+    const transformedData: BrandCompetitivenessData[] = market.brand_comparison.map((row: BrandCompetitivenessDataRow) => ({
       brand_name: row.brand_name,
       total_products_with_prices: row.total_products_with_prices,
       products_we_are_cheapest: row.products_we_are_cheapest,
@@ -92,7 +92,7 @@ export async function GET(request: NextRequest) {
         : 0,
       top_performing_brand: transformedData.length > 0 ? transformedData[0].brand_name : null,
       worst_performing_brand: transformedData.length > 0 
-        ? transformedData.sort((a, b) => a.market_dominance_percentage - b.market_dominance_percentage)[0].brand_name 
+        ? [...transformedData].sort((a, b) => a.market_dominance_percentage - b.market_dominance_percentage)[0].brand_name
         : null
     };
 

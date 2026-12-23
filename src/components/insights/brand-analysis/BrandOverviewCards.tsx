@@ -9,7 +9,7 @@ import { formatNumber, formatPercentage } from '@/lib/utils/format';
 interface BrandOverviewData {
   total_brands: number;
   total_products: number;
-  avg_market_dominance: number;
+  top_dominance: number;
   top_performing_brand: string | null;
   worst_performing_brand: string | null;
   brands_under_high_pressure?: number;
@@ -20,7 +20,6 @@ interface BrandOverviewData {
 
 interface BrandOverviewCardsProps {
   competitivenessData?: BrandOverviewData;
-  positioningData?: BrandOverviewData;
   pressureData?: BrandOverviewData;
   opportunityData?: BrandOverviewData;
   isLoading?: boolean;
@@ -29,7 +28,6 @@ interface BrandOverviewCardsProps {
 
 const BrandOverviewCards: React.FC<BrandOverviewCardsProps> = ({
   competitivenessData,
-  positioningData: _positioningData,
   pressureData,
   opportunityData,
   isLoading = false,
@@ -100,7 +98,7 @@ const BrandOverviewCards: React.FC<BrandOverviewCardsProps> = ({
                 <p className="text-lg font-bold text-gray-400">N/A</p>
               )}
               <p className="text-xs text-gray-500 mt-1">
-                {formatPercentage(competitivenessData?.avg_market_dominance || 0)} dominance
+                {competitivenessData?.top_performing_brand && formatPercentage(competitivenessData.top_dominance) + ' at or below market'}
               </p>
             </div>
           </div>
@@ -125,7 +123,7 @@ const BrandOverviewCards: React.FC<BrandOverviewCardsProps> = ({
                 <p className="text-lg font-bold text-gray-400">N/A</p>
               )}
               <p className="text-xs text-gray-500 mt-1">
-                Lowest positioning
+                {competitivenessData?.worst_performing_brand ? 'Lowest competitive share' : 'No higher prices found'}
               </p>
             </div>
           </div>
@@ -143,7 +141,7 @@ const BrandOverviewCards: React.FC<BrandOverviewCardsProps> = ({
                 {formatNumber(opportunityData?.opportunity_brands || 0)}
               </p>
               <p className="text-xs text-gray-500 mt-1">
-                Brands without our prices
+                50+ products without our prices
               </p>
             </div>
           </div>

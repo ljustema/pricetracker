@@ -55,7 +55,7 @@ export async function GET(request: NextRequest) {
     const supabase = createSupabaseAdminClient();
 
     // Call the database function to get brand price pressure data
-    const { data, error } = await supabase.rpc('get_brand_price_pressure_analysis', {
+    const { data, error } = await supabase.rpc('insight_brand_pressure', {
       p_user_id: userId,
       p_competitor_id: competitorId,
       p_days_back: daysBack
@@ -106,7 +106,7 @@ export async function GET(request: NextRequest) {
         ? transformedData.reduce((sum, brand) => sum + brand.price_change_frequency_score, 0) / transformedData.length 
         : 0,
       highest_pressure_brand: transformedData.length > 0 
-        ? transformedData.sort((a, b) => b.price_change_frequency_score - a.price_change_frequency_score)[0].brand_name 
+        ? [...transformedData].sort((a, b) => b.price_change_frequency_score - a.price_change_frequency_score)[0].brand_name
         : null,
       pressure_level_distribution: pressureLevelCounts,
       price_direction_distribution: priceDirectionCounts,

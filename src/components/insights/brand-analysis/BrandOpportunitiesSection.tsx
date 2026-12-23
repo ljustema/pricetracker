@@ -40,7 +40,7 @@ interface TrendingBrandsData {
   days_since_first_seen: number;
   current_product_count: number;
   competitor_count: number;
-  product_growth_rate: number;
+  product_growth_rate: number | null;
   avg_competitor_price: number;
   price_trend: string;
   avg_stock_level: number;
@@ -159,7 +159,7 @@ const BrandOpportunitiesSection: React.FC<BrandOpportunitiesSectionProps> = ({
                   Brands that competitors sell but we don't have prices for
                 </p>
                 <div className="flex gap-2">
-                  {onExport && (
+                  {onExport && brandsWithoutPricesData.length > 0 && (
                     <Button
                       variant="outline"
                       size="sm"
@@ -197,6 +197,7 @@ const BrandOpportunitiesSection: React.FC<BrandOpportunitiesSectionProps> = ({
                     </tr>
                   </thead>
                   <tbody className="bg-white divide-y divide-gray-200">
+                    {brandsWithoutPricesData.length === 0 && <tr><td colSpan={6} className="p-6 text-center text-gray-500">No additional brands with at least 50 verified products.</td></tr>}
                     {(showAllBrandsWithoutPrices ? brandsWithoutPricesData : brandsWithoutPricesData.slice(0, 10))
                       .map((brand, index) => (
                       <tr key={brand.brand_name} className={index % 2 === 0 ? 'bg-white' : 'bg-gray-50'}>
@@ -249,7 +250,7 @@ const BrandOpportunitiesSection: React.FC<BrandOpportunitiesSectionProps> = ({
                   Brands suitable for cross-docking model based on low stock levels
                 </p>
                 <div className="flex gap-2">
-                  {onExport && (
+                  {onExport && crossDockingData.length > 0 && (
                     <Button
                       variant="outline"
                       size="sm"
@@ -287,6 +288,7 @@ const BrandOpportunitiesSection: React.FC<BrandOpportunitiesSectionProps> = ({
                     </tr>
                   </thead>
                   <tbody className="bg-white divide-y divide-gray-200">
+                    {crossDockingData.length === 0 && <tr><td colSpan={6} className="p-6 text-center text-gray-500">No additional brands with at least 50 products with known stock and average stock up to 50.</td></tr>}
                     {(showAllCrossDocking ? crossDockingData : crossDockingData.slice(0, 10))
                       .map((brand, index) => (
                       <tr key={brand.brand_name} className={index % 2 === 0 ? 'bg-white' : 'bg-gray-50'}>
@@ -339,7 +341,7 @@ const BrandOpportunitiesSection: React.FC<BrandOpportunitiesSectionProps> = ({
                   New and trending brands based on recent appearance and growth
                 </p>
                 <div className="flex gap-2">
-                  {onExport && (
+                  {onExport && trendingBrandsData.length > 0 && (
                     <Button
                       variant="outline"
                       size="sm"
@@ -377,6 +379,7 @@ const BrandOpportunitiesSection: React.FC<BrandOpportunitiesSectionProps> = ({
                     </tr>
                   </thead>
                   <tbody className="bg-white divide-y divide-gray-200">
+                    {trendingBrandsData.length === 0 && <tr><td colSpan={6} className="p-6 text-center text-gray-500">No new brands with 10 or more verified products in the last 90 days.</td></tr>}
                     {(showAllTrending ? trendingBrandsData : trendingBrandsData.slice(0, 10))
                       .map((brand, index) => (
                       <tr key={brand.brand_name} className={index % 2 === 0 ? 'bg-white' : 'bg-gray-50'}>
@@ -392,7 +395,7 @@ const BrandOpportunitiesSection: React.FC<BrandOpportunitiesSectionProps> = ({
                           {formatNumber(brand.current_product_count)}
                         </td>
                         <td className="px-6 py-4 whitespace-nowrap text-sm text-gray-900">
-                          {brand.product_growth_rate > 0 ? '+' : ''}{brand.product_growth_rate.toFixed(1)}%
+                          {brand.product_growth_rate == null ? 'No baseline' : (brand.product_growth_rate > 0 ? '+' : '') + brand.product_growth_rate.toFixed(1) + '%'}
                         </td>
                         <td className="px-6 py-4 whitespace-nowrap">
                           <Badge className={getTrendCategoryColor(brand.trend_category)}>

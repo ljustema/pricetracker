@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect } from 'react';
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
 import { useToast } from '@/components/ui/use-toast';
@@ -101,275 +101,88 @@ const CompetitorAnalysisTab: React.FC = () => {
 
   const { toast } = useToast();
 
-  // Fetch competitors
-  const fetchCompetitors = useCallback(async () => {
-    try {
-      const response = await fetch('/api/competitors');
-      if (!response.ok) throw new Error('Failed to fetch competitors');
-
-      const competitorsData = await response.json();
-      setCompetitors(competitorsData || []);
-    } catch (error) {
-      console.error('Error fetching competitors:', error);
-      toast({
-        title: "Error",
-        description: "Failed to fetch competitors",
-        variant: "destructive",
-      });
-    }
-  }, [toast]);
-
-  // Fetch functions for each analysis type
-  const fetchPriceCompetitiveness = useCallback(async () => {
-    try {
-      // No date filtering - show current status of all products
-      const response = await fetch('/api/insights/competitor-analysis/price-competitiveness');
-      if (!response.ok) throw new Error('Failed to fetch price competitiveness data');
-
-      const result = await response.json();
-      setPriceCompetitivenessData(result.data || []);
-    } catch (error) {
-      console.error('Error fetching price competitiveness:', error);
-      toast({
-        title: "Error",
-        description: "Failed to fetch price competitiveness data",
-        variant: "destructive",
-      });
-    }
-  }, [toast]);
-
-  const fetchCompetitorPressure = useCallback(async () => {
-    try {
-      // No date filtering - show current status
-      const response = await fetch('/api/insights/competitor-analysis/pressure-analysis');
-      if (!response.ok) throw new Error('Failed to fetch competitor pressure data');
-
-      const result = await response.json();
-      setCompetitorPressureData(result.data || []);
-    } catch (error) {
-      console.error('Error fetching competitor pressure:', error);
-      toast({
-        title: "Error",
-        description: "Failed to fetch competitor pressure data",
-        variant: "destructive",
-      });
-    }
-  }, [toast]);
-
-  const fetchPriorityProducts = useCallback(async () => {
-    try {
-      // Show top 20 priority products without date filtering
-      const response = await fetch('/api/insights/competitor-analysis/priority-products?limit=20');
-      if (!response.ok) throw new Error('Failed to fetch priority products data');
-
-      const result = await response.json();
-      setPriorityProductsData(result.data || []);
-    } catch (error) {
-      console.error('Error fetching priority products:', error);
-      toast({
-        title: "Error",
-        description: "Failed to fetch priority products data",
-        variant: "destructive",
-      });
-    }
-  }, [toast]);
-
-  const fetchMarketPositioning = useCallback(async () => {
-    try {
-      // No date filtering - show current market positioning
-      const response = await fetch('/api/insights/competitor-analysis/market-positioning');
-      if (!response.ok) throw new Error('Failed to fetch market positioning data');
-
-      const result = await response.json();
-      setMarketPositioningData(result.data || null);
-    } catch (error) {
-      console.error('Error fetching market positioning:', error);
-      toast({
-        title: "Error",
-        description: "Failed to fetch market positioning data",
-        variant: "destructive",
-      });
-    }
-  }, [toast]);
-
-  const fetchPriceChangeFrequency = useCallback(async () => {
-    try {
-      _setPriceChangeFrequencyLoading(true);
-      const response = await fetch(`/api/insights/competitor-analysis/price-change-frequency?days=${_priceChangeFrequencyPeriod}`);
-      if (!response.ok) throw new Error('Failed to fetch price change frequency data');
-
-      const result = await response.json();
-      setPriceChangeFrequencyData(result.data || []);
-    } catch (error) {
-      console.error('Error fetching price change frequency:', error);
-      toast({
-        title: "Error",
-        description: "Failed to fetch price change frequency data",
-        variant: "destructive",
-      });
-    } finally {
-      _setPriceChangeFrequencyLoading(false);
-    }
-  }, [_priceChangeFrequencyPeriod, toast]);
-
-  // Fetch initial data (excluding price change frequency)
-  const fetchInitialData = useCallback(async () => {
+  const [retry, setRetry] = useState(0);
+  const [frequencyError, setFrequencyError] = useState(false);
+  const [isExporting, setIsExporting] = useState(false);
+  useEffect(() => {
+    const controller = new AbortController();
+    const load = async (url: string) => {
+      const response = await fetch(url, { signal: controller.signal });
+      if (!response.ok) throw new Error('Failed to fetch competitor analysis data');
+      return response.json();
+    };
     setIsLoading(true);
     setError(null);
+    Promise.all([
+      load('/api/competitors'),
+      load('/api/insights/competitor-analysis/market-positioning'),
+      load('/api/insights/competitor-analysis/priority-products?limit=10')
+    ]).then(([shops, market, products]) => {
+      if (controller.signal.aborted) return;
+      setCompetitors(shops.filter((shop: Competitor & {is_active: boolean}) => shop.is_active));
+      setMarketPositioningData(market.data);
+      setPriceCompetitivenessData(market.comparison);
+      setCompetitorPressureData(market.pressure);
+      setPriorityProductsData(products.data);
+    }).catch(() => {
+      if (!controller.signal.aborted) setError('Failed to fetch competitor analysis data');
+    }).finally(() => {
+      if (!controller.signal.aborted) setIsLoading(false);
+    });
+    return () => controller.abort();
+  }, [retry]);
 
-    try {
-      await Promise.all([
-        fetchCompetitors(),
-        fetchPriceCompetitiveness(),
-        fetchCompetitorPressure(),
-        fetchPriorityProducts(),
-        fetchMarketPositioning()
-      ]);
-    } catch (error) {
-      console.error('Error fetching competitor analysis data:', error);
-      setError('Failed to fetch competitor analysis data');
-    } finally {
-      setIsLoading(false);
-    }
-  }, [fetchCompetitors, fetchPriceCompetitiveness, fetchCompetitorPressure, fetchPriorityProducts, fetchMarketPositioning]);
-
-  // Separate function for all data (used by retry button)
-  const fetchAllData = useCallback(async () => {
-    setIsLoading(true);
-    setError(null);
-
-    try {
-      await Promise.all([
-        fetchCompetitors(),
-        fetchPriceCompetitiveness(),
-        fetchCompetitorPressure(),
-        fetchPriorityProducts(),
-        fetchMarketPositioning(),
-        fetchPriceChangeFrequency()
-      ]);
-    } catch (error) {
-      console.error('Error fetching competitor analysis data:', error);
-      setError('Failed to fetch competitor analysis data');
-    } finally {
-      setIsLoading(false);
-    }
-  }, [fetchCompetitors, fetchPriceCompetitiveness, fetchCompetitorPressure, fetchPriorityProducts, fetchMarketPositioning, fetchPriceChangeFrequency]);
-
-  // Initial data fetch
   useEffect(() => {
-    fetchInitialData();
-  }, [fetchInitialData]);
-
-  // Separate effect for price change frequency to avoid reloading all data
-  useEffect(() => {
-    fetchPriceChangeFrequency();
-  }, [_priceChangeFrequencyPeriod, fetchPriceChangeFrequency]);
-
-
+    const controller = new AbortController();
+    _setPriceChangeFrequencyLoading(true);
+    setFrequencyError(false);
+    setPriceChangeFrequencyData([]);
+    fetch('/api/insights/competitor-analysis/price-change-frequency?days=' + _priceChangeFrequencyPeriod, {
+      signal: controller.signal
+    }).then(response => {
+      if (!response.ok) throw new Error('Price change request failed');
+      return response.json();
+    }).then(result => {
+      if (!controller.signal.aborted) setPriceChangeFrequencyData(result.data);
+    }).catch(() => {
+      if (!controller.signal.aborted) setFrequencyError(true);
+    }).finally(() => {
+      if (!controller.signal.aborted) _setPriceChangeFrequencyLoading(false);
+    });
+    return () => controller.abort();
+  }, [_priceChangeFrequencyPeriod, retry]);
 
   const _exportPriorityProducts = async () => {
+    if (isExporting) return;
+    setIsExporting(true);
     try {
-      // Fetch all products in batches to avoid Supabase 1000 limit
-      let allProducts: PriorityProductData[] = [];
-      let offset = 0;
-      const batchSize = 1000;
-      let hasMore = true;
-
-      toast({
-        title: "Exporting...",
-        description: "Fetching all products that need price matching. This may take a moment.",
+      const response = await fetch('/api/insights/competitor-analysis/priority-products', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ format: 'csv', limit: 'all' })
       });
-
-      while (hasMore) {
-        const response = await fetch('/api/insights/competitor-analysis/priority-products', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            brand_filter: null,
-            limit: batchSize,
-            offset: offset,
-            format: 'json' // Get JSON first to check if there are more
-          })
-        });
-
-        if (!response.ok) throw new Error('Failed to fetch priority products');
-
-        const result = await response.json();
-        const batchProducts = result.data || [];
-
-        allProducts = allProducts.concat(batchProducts);
-
-        // Check if we got a full batch (indicating there might be more)
-        hasMore = batchProducts.length === batchSize;
-        offset += batchSize;
-
-        // Safety check to prevent infinite loops
-        if (offset > 50000) {
-          console.warn('Reached safety limit of 50,000 products');
-          break;
-        }
+      if (!response.ok || response.headers.get('X-Export-Truncated') === 'true'
+          || !response.headers.get('content-type')?.includes('text/csv')) {
+        throw new Error('Incomplete export');
       }
-
-      // Convert to CSV
-      if (allProducts.length === 0) {
-        toast({
-          title: "No Data",
-          description: "No products found that need price matching",
-        });
+      const count = Number(response.headers.get('X-Total-Rows'));
+      if (!count) {
+        toast({ title: 'No Data', description: 'No products found that need price matching' });
         return;
       }
-
-      const headers = [
-        'Product Name',
-        'SKU',
-        'Brand',
-        'EAN',
-        'Our Price',
-        'Lowest Competitor Price',
-        'Price Difference',
-        'Price Difference %',
-        'Competitor Count',
-        'Competitor with lowest price'
-      ];
-
-      const csvContent = [
-        headers.join(','),
-        ...allProducts.map(product => [
-          `"${product.product_name?.replace(/"/g, '""') || ''}"`,
-          `"${product.product_sku || ''}"`,
-          `"${product.product_brand?.replace(/"/g, '""') || ''}"`,
-          `"${product.product_ean || ''}"`,
-          product.our_price || '',
-          product.lowest_competitor_price || '',
-          product.price_difference || '',
-          product.price_difference_percentage || '',
-          product.competitor_count || '',
-          `"${product.most_competitive_competitor_name?.replace(/"/g, '""') || ''}"`
-        ].join(','))
-      ].join('\n');
-
-      // Download the file
-      const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
-      const url = window.URL.createObjectURL(blob);
+      const url = window.URL.createObjectURL(await response.blob());
       const a = document.createElement('a');
       a.href = url;
-      a.download = `price-matching-list-${new Date().toISOString().split('T')[0]}.csv`;
+      a.download = 'price-matching-list-' + new Date().toISOString().split('T')[0] + '.csv';
       document.body.appendChild(a);
       a.click();
       window.URL.revokeObjectURL(url);
-      document.body.removeChild(a);
-
-      toast({
-        title: "Success",
-        description: `Exported ${formatNumber(allProducts.length)} products that need price matching`,
-      });
-    } catch (error) {
-      console.error('Error exporting priority products:', error);
-      toast({
-        title: "Error",
-        description: "Failed to export price matching list",
-        variant: "destructive",
-      });
+      a.remove();
+      toast({ title: 'Success', description: 'Exported ' + formatNumber(count) + ' products that need price matching' });
+    } catch {
+      toast({ title: 'Error', description: 'Failed to export the complete price matching list. Please retry.', variant: 'destructive' });
+    } finally {
+      setIsExporting(false);
     }
   };
 
@@ -394,7 +207,7 @@ const CompetitorAnalysisTab: React.FC = () => {
             <AlertTriangle className="h-12 w-12 mx-auto mb-4" />
             <p className="text-lg font-medium">Error loading competitor analysis</p>
             <p className="mt-1">{error}</p>
-            <Button onClick={fetchAllData} className="mt-4">
+            <Button onClick={() => setRetry(value => value + 1)} className="mt-4">
               Try Again
             </Button>
           </div>
@@ -419,7 +232,7 @@ const CompetitorAnalysisTab: React.FC = () => {
               Market Positioning Overview
             </CardTitle>
             <CardDescription>
-              Overall competitive position and market coverage. This shows how many of your products have competitor data and how competitive your pricing is overall.
+              Active products with our retail price, compared to the lowest competitor price verified in the last 72 hours.
             </CardDescription>
           </CardHeader>
           <CardContent>
@@ -429,7 +242,7 @@ const CompetitorAnalysisTab: React.FC = () => {
                   {formatNumber(_marketPositioningData.total_our_products)}
                 </div>
                 <div className="text-sm text-gray-600">Total Our Products</div>
-                <div className="text-xs text-gray-500 mt-1">All products in your catalog</div>
+                <div className="text-xs text-gray-500 mt-1">Active products with a retail price</div>
               </div>
               <div className="text-center p-4 bg-green-50 rounded-lg">
                 <div className="text-2xl font-bold text-green-600">
@@ -440,17 +253,17 @@ const CompetitorAnalysisTab: React.FC = () => {
               </div>
               <div className="text-center p-4 bg-emerald-50 rounded-lg">
                 <div className="text-2xl font-bold text-emerald-600">
-                  {formatPercentage(_marketPositioningData.competitive_percentage)}
+                  {_marketPositioningData.products_with_competitor_data ? formatPercentage(_marketPositioningData.competitive_percentage) : '—'}
                 </div>
                 <div className="text-sm text-gray-600">Competitive Products</div>
                 <div className="text-xs text-gray-500 mt-1">Products priced at or below competitors</div>
               </div>
               <div className="text-center p-4 bg-orange-50 rounded-lg">
                 <div className="text-2xl font-bold text-orange-600">
-                  {formatPercentage(_marketPositioningData.avg_price_premium_percentage)}
+                  {_marketPositioningData.overpriced_products ? formatPercentage(_marketPositioningData.avg_price_premium_percentage) : '—'}
                 </div>
                 <div className="text-sm text-gray-600">Avg Price Premium</div>
-                <div className="text-xs text-gray-500 mt-1">How much higher your prices are on average</div>
+                <div className="text-xs text-gray-500 mt-1">Average premium on higher-priced products</div>
               </div>
             </div>
             <div className="mt-4 grid grid-cols-1 md:grid-cols-2 gap-4">
@@ -560,7 +373,7 @@ const CompetitorAnalysisTab: React.FC = () => {
               Competitor Pressure Analysis
             </CardTitle>
             <CardDescription>
-              Shows which competitors have the lowest prices on the most products. This identifies market leaders and pricing pressure points.
+              Lowest prices on matched products, including our own prices. Ties count for every shop at the lowest price.
             </CardDescription>
           </CardHeader>
           <CardContent>
@@ -625,7 +438,7 @@ const CompetitorAnalysisTab: React.FC = () => {
               Priority Products for Repricing
             </CardTitle>
             <CardDescription>
-              Products where you're significantly more expensive than competitors. These are your highest priority for price adjustments to stay competitive.
+              The ten largest price gaps. The percentage shows the discount needed to match the lowest competitor.
             </CardDescription>
           </CardHeader>
           <CardContent>
@@ -637,7 +450,7 @@ const CompetitorAnalysisTab: React.FC = () => {
                     <th className="text-right p-2">Our Price</th>
                     <th className="text-right p-2">Lowest Competitor</th>
                     <th className="text-right p-2">Difference</th>
-                    <th className="text-right p-2">% Higher</th>
+                    <th className="text-right p-2">Discount Needed</th>
                     <th className="text-left p-2">Competitor with lowest price</th>
                   </tr>
                 </thead>
@@ -658,16 +471,16 @@ const CompetitorAnalysisTab: React.FC = () => {
                         <div className="text-xs text-gray-500">{product.product_sku}</div>
                       </td>
                       <td className="text-right p-2 font-medium">
-                        {formatNumber(product.our_price)} kr
+                        {formatNumber(product.our_price, 2)} kr
                       </td>
                       <td className="text-right p-2 text-green-600">
-                        {formatNumber(product.lowest_competitor_price)} kr
+                        {formatNumber(product.lowest_competitor_price, 2)} kr
                       </td>
                       <td className="text-right p-2 text-red-600 font-medium">
-                        +{formatNumber(product.price_difference)} kr
+                        +{formatNumber(product.price_difference, 2)} kr
                       </td>
                       <td className="text-right p-2 text-red-600 font-medium">
-                        +{formatPercentage(product.price_difference_percentage)}
+                        {formatPercentage(product.price_difference_percentage)}
                       </td>
                       <td className="p-2 text-sm">
                         {product.most_competitive_competitor_name}
@@ -677,20 +490,18 @@ const CompetitorAnalysisTab: React.FC = () => {
                 </tbody>
               </table>
             </div>
-            {_priorityProductsData.length > 10 && (
               <div className="mt-4 text-center">
-                <Button onClick={_exportPriorityProducts} variant="outline">
+                <Button onClick={_exportPriorityProducts} disabled={isExporting} variant="outline">
                   <Download className="h-4 w-4 mr-2" />
-                  Export Complete Price Matching List
+                  {isExporting ? "Exporting..." : "Export Complete Price Matching List"}
                 </Button>
               </div>
-            )}
           </CardContent>
         </Card>
       )}
+      {!_priorityProductsData.length && <p className="text-sm text-gray-500">No verified products need a lower price.</p>}
 
       {/* Price Change Frequency */}
-      {_priceChangeFrequencyData && _priceChangeFrequencyData.length > 0 && (
         <Card>
           <CardHeader>
             <CardTitle className="flex items-center gap-2">
@@ -730,8 +541,10 @@ const CompetitorAnalysisTab: React.FC = () => {
           </CardHeader>
           <CardContent>
             <div className="space-y-4">
+              {frequencyError && <p role="alert">Could not load price changes. <Button variant="outline" onClick={() => setRetry(value => value + 1)}>Retry</Button></p>}
+              {!frequencyError && !_priceChangeFrequencyLoading && !_priceChangeFrequencyData.length && <p>No price changes in this period.</p>}
               {_priceChangeFrequencyData.map((competitor: PriceChangeFrequencyData) => (
-                <div key={competitor.competitor_id || 'our-company'} className="p-4 border rounded-lg">
+                <div key={competitor.competitor_id || 'our-company-' + competitor.competitor_name} className="p-4 border rounded-lg">
                   <div className="flex justify-between items-center mb-2">
                     <div className="flex items-center gap-2">
                       <h4 className="font-semibold">{competitor.competitor_name}</h4>
@@ -797,7 +610,6 @@ const CompetitorAnalysisTab: React.FC = () => {
             </div>
           </CardContent>
         </Card>
-      )}
     </div>
   );
 };

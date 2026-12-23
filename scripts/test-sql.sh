@@ -34,3 +34,7 @@ run_sql_suite tests/sql/morning.fixture.sql supabase/migrations/20261223122000_p
   tests/sql/partial-morning.fixture.sql supabase/migrations/20261223130000_partial_morning_export.sql \
   supabase/migrations/20261223132000_guard_partial_morning_inputs.sql tests/sql/partial-morning.test.sql
 run_sql_suite tests/sql/earlier-schedule.test.sql
+run_sql_suite tests/sql/verified-insights.test.sql
+run_sql_suite tests/sql/product-insights.test.sql
+run_sql_suite tests/sql/insights-refresh.test.sql
+run_sql_suite tests/sql/stock-insights.test.sql

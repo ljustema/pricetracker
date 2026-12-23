@@ -1,3 +1,4 @@
+import { csvCell } from '../../brand-analysis/csv';
 import { NextRequest, NextResponse } from 'next/server';
 import { getServerSession } from 'next-auth';
 import { authOptions } from '@/lib/auth/options';
@@ -37,8 +38,6 @@ export async function GET(request: NextRequest) {
     const url = new URL(request.url);
     const competitorIds = url.searchParams.get('competitor_ids');
     const brandFilter = url.searchParams.get('brand_filter');
-    const startDate = url.searchParams.get('start_date');
-    const endDate = url.searchParams.get('end_date');
 
     console.time('api-competitor-analysis-price-competitiveness');
 
@@ -57,13 +56,12 @@ export async function GET(request: NextRequest) {
     }
 
     // Call the database function
-    const { data: competitivenessData, error } = await supabase.rpc('get_competitor_price_analysis', {
+    const { data: market, error } = await supabase.rpc('insight_current_market', {
       p_user_id: userId,
       p_competitor_ids: competitorIdsArray,
       p_brand_filter: brandFilter || null,
-      p_start_date: startDate || null,
-      p_end_date: endDate || null
     });
+    const competitivenessData = market?.comparison;
 
     if (error) {
       console.error('Error fetching price competitiveness data:', error);
@@ -111,19 +109,16 @@ export async function POST(request: NextRequest) {
     const { 
       competitor_ids, 
       brand_filter, 
-      start_date, 
-      end_date, 
       format = 'csv' 
     } = body;
 
     // Call the database function
-    const { data: competitivenessData, error } = await supabase.rpc('get_competitor_price_analysis', {
+    const { data: market, error } = await supabase.rpc('insight_current_market', {
       p_user_id: userId,
       p_competitor_ids: competitor_ids || null,
       p_brand_filter: brand_filter || null,
-      p_start_date: start_date || null,
-      p_end_date: end_date || null
     });
+    const competitivenessData = market?.comparison;
 
     if (error) {
       console.error('Error fetching price competitiveness data for export:', error);
@@ -163,9 +158,7 @@ export async function POST(request: NextRequest) {
 
       const csvContent = [
         csvHeaders.join(','),
-        ...csvRows.map((row: (string | number)[]) => row.map(cell =>
-          typeof cell === 'string' && cell.includes(',') ? `"${cell}"` : cell
-        ).join(','))
+        ...csvRows.map((row: (string | number)[]) => row.map(csvCell).join(','))
       ].join('\n');
 
       return new NextResponse(csvContent, {

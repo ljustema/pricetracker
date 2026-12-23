@@ -1,3 +1,4 @@
+import { csvCell } from '../csv';
 import { NextRequest, NextResponse } from 'next/server';
 import { getServerSession } from 'next-auth';
 import { authOptions } from '@/lib/auth/options';
@@ -11,7 +12,7 @@ interface TrendingBrandsData {
   days_since_first_seen: number;
   current_product_count: number;
   competitor_count: number;
-  product_growth_rate: number;
+  product_growth_rate: number | null;
   avg_competitor_price: number;
   price_trend: string;
   avg_stock_level: number;
@@ -52,8 +53,9 @@ export async function GET(request: NextRequest) {
     const supabase = createSupabaseAdminClient();
 
     // Call the database function to get trending brands
-    const { data, error } = await supabase.rpc('get_trending_new_brands', {
+    const { data: result, error } = await supabase.rpc('insight_brand_opportunities', {
       p_user_id: userId,
+      p_competitor_id: searchParams.get('competitor_id') || null,
       p_days_back: daysBack
     });
 
@@ -68,13 +70,13 @@ export async function GET(request: NextRequest) {
     console.timeEnd('api-brand-analysis-trending-brands');
 
     // Transform the data for the frontend
-    const transformedData: TrendingBrandsData[] = (data || []).map((row: TrendingBrandsDataRow) => ({
+    const transformedData: TrendingBrandsData[] = result.trending.map((row: TrendingBrandsDataRow) => ({
       brand_name: row.brand_name,
       first_seen_date: row.first_seen_date,
       days_since_first_seen: row.days_since_first_seen,
       current_product_count: row.current_product_count,
       competitor_count: row.competitor_count,
-      product_growth_rate: parseFloat(row.product_growth_rate || '0'),
+      product_growth_rate: row.product_growth_rate == null ? null : Number(row.product_growth_rate),
       avg_competitor_price: parseFloat(row.avg_competitor_price || '0'),
       price_trend: row.price_trend,
       avg_stock_level: parseFloat(row.avg_stock_level || '0'),
@@ -93,6 +95,7 @@ export async function GET(request: NextRequest) {
       return acc;
     }, {} as Record<string, number>);
 
+    const growth = transformedData.flatMap(b => b.product_growth_rate == null ? [] : [b.product_growth_rate]);
     const summary = {
       total_trending_brands: transformedData.length,
       total_products: transformedData.reduce((sum, brand) => sum + brand.current_product_count, 0),
@@ -102,11 +105,9 @@ export async function GET(request: NextRequest) {
       hottest_new_brand: transformedData.length > 0 ? transformedData[0].brand_name : null,
       hot_new_brands: transformedData.filter(brand => brand.trend_category === 'Hot New Brand').length,
       rapidly_growing_brands: transformedData.filter(brand => brand.trend_category === 'Rapidly Growing').length,
-      avg_growth_rate: transformedData.length > 0 
-        ? transformedData.reduce((sum, brand) => sum + brand.product_growth_rate, 0) / transformedData.length 
-        : 0,
+      avg_growth_rate: growth.length ? growth.reduce((sum, value) => sum + value, 0) / growth.length : null,
       newest_brand: transformedData.length > 0 
-        ? transformedData.sort((a, b) => a.days_since_first_seen - b.days_since_first_seen)[0]
+        ? [...transformedData].sort((a, b) => a.days_since_first_seen - b.days_since_first_seen)[0]
         : null,
       trend_category_distribution: trendCategoryCounts,
       price_trend_distribution: priceTrendCounts,
@@ -149,8 +150,9 @@ export async function POST(request: NextRequest) {
     const supabase = createSupabaseAdminClient();
 
     // Get the data for export
-    const { data, error } = await supabase.rpc('get_trending_new_brands', {
+    const { data: result, error } = await supabase.rpc('insight_brand_opportunities', {
       p_user_id: userId,
+      p_competitor_id: body.competitor_id || null,
       p_days_back: days_back
     });
 
@@ -162,6 +164,7 @@ export async function POST(request: NextRequest) {
       );
     }
 
+    const data = result.trending;
     if (format === 'csv') {
       // Convert to CSV format
       const headers = [
@@ -181,17 +184,17 @@ export async function POST(request: NextRequest) {
       const csvRows = [
         headers.join(','),
         ...(data || []).map((row: TrendingBrandsDataRow) => [
-          `"${row.brand_name}"`,
+          csvCell(row.brand_name),
           row.first_seen_date,
           row.days_since_first_seen,
           row.current_product_count,
           row.competitor_count,
-          parseFloat(row.product_growth_rate || '0').toFixed(2),
+          row.product_growth_rate == null ? '' : Number(row.product_growth_rate).toFixed(2),
           parseFloat(row.avg_competitor_price || '0').toFixed(2),
-          `"${row.price_trend}"`,
-          parseFloat(row.avg_stock_level || '0').toFixed(2),
+          csvCell(row.price_trend),
+          row.avg_stock_level == null ? '' : Number(row.avg_stock_level).toFixed(2),
           parseFloat(row.trending_score || '0').toFixed(2),
-          `"${row.trend_category}"`
+          csvCell(row.trend_category)
         ].join(','))
       ];
 
