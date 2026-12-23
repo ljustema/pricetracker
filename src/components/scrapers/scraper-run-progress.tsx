@@ -12,6 +12,9 @@ import { ScraperClientService } from "@/lib/services/scraper-client-service";
 import { CheckIcon, XIcon, LoaderIcon, ClockIcon, StopCircle } from "lucide-react";
 import { Button } from "../ui/button";
 
+const successfulStatuses = ['success', 'completed'];
+const terminalStatuses = [...successfulStatuses, 'failed', 'stopped', 'cancelled', 'partial'];
+
 interface ScraperRunProgressProps {
   scraperId: string;
   runId: string;
@@ -105,13 +108,13 @@ export default function ScraperRunProgress({
       try {
         const status = await ScraperClientService.getScraperRunStatus(scraperId, runId);
         if (disposed) return;
-        const isComplete = status.isComplete || ['success', 'completed', 'failed', 'stopped'].includes(status.status);
+        const isComplete = status.isComplete || terminalStatuses.includes(status.status);
         setError(null);
         setProgress({ ...status, isComplete });
         onStatus?.(status.status);
         failures = 0;
         if (isComplete) {
-          const success = ['success', 'completed'].includes(status.status);
+          const success = successfulStatuses.includes(status.status);
           onComplete?.(success, status.productCount, status.errorMessage);
           return;
         }
@@ -205,16 +208,29 @@ export default function ScraperRunProgress({
     );
   }
 
-  const progressPercent = progress.totalBatches && progress.totalBatches > 0
-    ? Math.min(100, Math.round(100 * progress.productCount / progress.totalBatches))
-    : null;
+  // A page can yield no prices or several variants. Only the worker's
+  // counters describe how far the current stage has progressed.
+  const { currentBatch, totalBatches, currentPhase, status, isComplete } = progress;
+  const { phase, phaseText } = determinePhase();
+  const success = successfulStatuses.includes(status);
+  const hasCounts = totalBatches !== null && Number.isSafeInteger(totalBatches) && totalBatches > 0 &&
+    Number.isSafeInteger(currentBatch) && currentBatch >= 0 && currentBatch <= totalBatches;
+  const stageFinished = hasCounts && currentBatch === totalBatches;
+  // Some scrapers report only every tenth page. Keep their last reported
+  // count separate from the final run status without inventing a final count.
+  const progressPercent = success && stageFinished ? 100
+    : !isComplete && phase === 'processing-products' && hasCounts && !stageFinished
+      ? Math.floor(100 * currentBatch / totalBatches)
+      : null;
+  const counterLabel = isComplete && !stageFinished ? 'Last reported progress'
+    : currentPhase === 2 ? 'Pages or items processed' : 'Reported progress';
 
   return (
     <div className="space-y-4">
       <div className="flex items-center justify-between">
         <div className="flex items-center">
-          {progress.isComplete ? (
-            progress.status === 'success' || progress.status === 'completed' ? (
+          {isComplete ? (
+            success ? (
               <CheckIcon className="h-5 w-5 text-green-500 mr-2" />
             ) : (
               <XIcon className="h-5 w-5 text-red-500 mr-2" />
@@ -224,15 +240,16 @@ export default function ScraperRunProgress({
           )}
           <div>
             <span className="font-medium block">
-              {progress.isComplete
-                ? progress.status === 'success' || progress.status === 'completed'
-                  ? 'Scrape completed successfully'
-                  : progress.status === 'stopped' ? 'Scrape stopped' : 'Scrape failed'
-                : progress.status === 'pending' ? 'Scrape queued' : 'Scraping in progress...'}
+              {isComplete
+                ? success ? 'Scrape completed successfully'
+                  : status === 'stopped' ? 'Scrape stopped'
+                  : status === 'cancelled' ? 'Scrape cancelled'
+                  : status === 'partial' ? 'Scrape partially completed' : 'Scrape failed'
+                : status === 'pending' ? 'Scrape queued' : 'Scraping in progress...'}
             </span>
             {!progress.isComplete && (
               <span className="text-sm text-gray-600 block">
-                {determinePhase().phaseText}
+                {stageFinished && phase === 'processing-products' ? 'Waiting for the final result...' : phaseText}
               </span>
             )}
           </div>
@@ -243,13 +260,14 @@ export default function ScraperRunProgress({
         </div>
       </div>
 
-      {!progress.isComplete && progressPercent !== null && determinePhase().phase === 'processing-products' && (
+      {progressPercent !== null && (
         <div className="space-y-2">
           <div className="flex justify-between text-sm">
-            <span>Product processing</span>
+            <span>{success ? 'Completed' : 'Processing progress'}</span>
             <span>{progressPercent}%</span>
           </div>
-          <div className="w-full bg-gray-200 rounded-full h-2.5">
+          <div role="progressbar" aria-label="Scrape progress" aria-valuenow={progressPercent}
+            className="w-full bg-gray-200 rounded-full h-2.5">
             <div className="h-2.5 rounded-full bg-indigo-600" style={{ width: `${progressPercent}%` }} />
           </div>
         </div>
@@ -260,17 +278,10 @@ export default function ScraperRunProgress({
           <span className="text-gray-500">Products found:</span>
           <span className="ml-2 font-medium">{progress.productCount}</span>
         </div>
-        {/* Show products processed during product processing phase */}
-        {determinePhase().phase !== 'collecting-urls' && (
+        {hasCounts && (
           <div>
-            <span className="text-gray-500">Products processed:</span>
-            <span className="ml-2 font-medium">
-              {/* Use consistent product count display */}
-              {progress.totalBatches && progress.totalBatches > 0
-                ? `${progress.productCount} of ${progress.totalBatches}`
-                : progress.productCount
-              }
-            </span>
+            <span className="text-gray-500">{counterLabel}:</span>
+            <span className="ml-2 font-medium">{currentBatch} of {totalBatches}</span>
           </div>
         )}
         <div>
@@ -294,23 +305,23 @@ export default function ScraperRunProgress({
       </div>
 
       {/* Phase information - more prominent */}
-      {progress && progress.status === 'running' && determinePhase().phase === 'collecting-urls' && (
+      {status === 'running' && phase === 'collecting-urls' && (
         <div className="mt-4 p-3 bg-blue-100 text-blue-800 rounded-md border border-blue-200 shadow-sm">
           <h4 className="font-semibold text-sm mb-1">URL Collection Phase</h4>
           <p className="text-sm">The scraper is gathering all product URLs from the website. This phase may take a few minutes depending on the site size.</p>
         </div>
       )}
 
-      {progress && progress.status === 'running' && determinePhase().phase === 'processing-products' && (
+      {status === 'running' && phase === 'processing-products' && (
         <div className="mt-4 p-3 bg-indigo-100 text-indigo-800 rounded-md border border-indigo-200 shadow-sm">
           <h4 className="font-semibold text-sm mb-1">Product Processing Phase</h4>
-          <p className="text-sm">The scraper is now processing product pages. Progress is based on the number of URLs processed.</p>
+          <p className="text-sm">Each page can yield zero or more products. The progress count tracks the work reported by the scraper.</p>
         </div>
       )}
 
-      <div className="mt-4 text-xs text-gray-500">
-        <p>Note: Closing this page does not stop a queued or running scraper.</p>
-      </div>
+      {!isComplete && (
+        <p className="mt-4 text-xs text-gray-500">Closing this page does not stop a queued or running scraper.</p>
+      )}
 
       {progress.progressMessages.length > 0 && (
         <div className="mt-4">

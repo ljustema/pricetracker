@@ -10,7 +10,7 @@
  * - Filters out non-buyable products (watchable class) to only import purchasable items
  * - Stock data is stored in temp_competitors_scraped_data for processing by database functions
  *
- * Version 1.8.1 - Validate every sitemap before processing product pages
+ * Version 1.8.2 - Count crawled pages separately from accepted prices
  */
 
 // ------------------------------------ //
@@ -144,6 +144,12 @@ interface StockData {
   raw_data: Record<string, any> | null;
 }
 
+function newSkipCounts() {
+  return { watchOnly: 0, discontinued: 0, missingName: 0, invalidPrice: 0,
+    missingIdentifier: 0, filtered: 0, extractionError: 0 };
+}
+type SkipCounts = ReturnType<typeof newSkipCounts>;
+
 interface ScrapedProductData {
   name: string;
   competitor_price: number | null; // Updated field name to match temp_competitors_scraped_data table
@@ -204,7 +210,7 @@ function logError(message: string, error?: unknown): void {
 function getMetadata(): ScriptMetadata {
   const metadata: ScriptMetadata = {
     name: "Ljus och Miljö Crawlee Scraper",
-    version: "1.8.1",
+    version: "1.8.2",
     description: "High-performance scraper for ljusochmiljo.se using Crawlee framework with optimized concurrency, batch processing, improved schema.org data extraction, dynamic sitemap discovery, strict EAN validation, and stock tracking functionality. Includes rate limiting optimizations to prevent HTTP/2 GOAWAY errors and filters out non-buyable products.",
     target_url: CONFIG.SITE.BASE_URL,
     required_libraries: ["crawlee", "fast-xml-parser", "yargs"],
@@ -482,7 +488,11 @@ function cleanPriceText(priceText: string | null | undefined): number | null {
 /**
  * Extracts product data from a page
  */
-async function extractProductData($: any, url: string): Promise<ScrapedProductData | null> {
+async function extractProductData($: any, url: string, skipped?: SkipCounts): Promise<ScrapedProductData | null> {
+  const skip = (reason: keyof SkipCounts) => {
+    if (skipped) skipped[reason]++;
+    return null;
+  };
   try {
     // First check if product is buyable - skip non-buyable products (watchable)
     const productOffer = $('.product-offer');
@@ -491,8 +501,7 @@ async function extractProductData($: any, url: string): Promise<ScrapedProductDa
       const isBuyable = productOffer.hasClass('buyable');
 
       if (isWatchable && !isBuyable) {
-        logProgress(`Skipping non-buyable (watchable) product: ${url}`);
-        return null; // Skip this product entirely
+        return skip('watchOnly');
       }
     }
 
@@ -529,8 +538,7 @@ async function extractProductData($: any, url: string): Promise<ScrapedProductDa
 
     // Check if product is discontinued
     if (stockStatusText === 'Utgången produkt' || hasDiscontinuedClass || mediaHasDiscontinuedClass) {
-      // Skip discontinued products
-      return null;
+      return skip('discontinued');
     } else if (stockStatusText.toLowerCase().includes('slut i lager')) {
       productData.is_available = false;
     }
@@ -735,18 +743,18 @@ async function extractProductData($: any, url: string): Promise<ScrapedProductDa
       productData.availability_date = stockData.availability_date;
       productData.raw_stock_data = stockData.raw_data;
 
-      logProgress(`Extracted stock data for ${url}: status="${stockData.status}"`);
     }
 
-    if (!productData.name || !productData.competitor_price || productData.currency_code !== 'SEK' ||
-        (!productData.ean && !(productData.sku?.trim() && productData.brand?.trim()))) {
-      return null;
+    if (!productData.name) return skip('missingName');
+    if (!productData.competitor_price || productData.currency_code !== 'SEK') return skip('invalidPrice');
+    if (!productData.ean && !(productData.sku?.trim() && productData.brand?.trim())) {
+      return skip('missingIdentifier');
     }
 
     return productData;
   } catch (error) {
     logError(`Error extracting product data from ${url}`, error);
-    return null;
+    return skip('extractionError');
   }
 }
 
@@ -883,26 +891,19 @@ async function scrape(context: ScriptContext): Promise<void> {
     // Initialize a request queue for product extraction
     const requestQueue = await RequestQueue.open();
 
-    // Track progress
-    let processedCount = 0;
-    let batchCount = 0;
-    const totalUrls = productUrls.length;
-    const batchSize = CONFIG.PERFORMANCE.BATCH_SIZE;
-
+    const skipped = newSkipCounts();
+    let accepted = 0;
+    let handled = 0;
+    let queued = 0;
     let failedRequests = 0;
-
-    // Add all product URLs to the queue
     for (const url of productUrls) {
-      await requestQueue.addRequest({
-        url,
-        userData: { label: 'PRODUCT' }
-      });
+      const queuedPage = await requestQueue.addRequest({ url, userData: { label: 'PRODUCT' } });
+      if (!queuedPage.wasAlreadyPresent) queued++;
     }
 
-    // Set up progress reporting
-    const progressInterval = setInterval(() => {
-      logProgress(`Phase 2: Processing products: ${processedCount}/${totalUrls} (Batch: ${batchCount})`, 2);
-    }, 5000);
+    // Only the worker counts saved rows. Progress always refers to page requests.
+    const report = () => logProgress(`Pages: ${handled}/${queued} | Prices: ${accepted}`, 2);
+    const progressInterval = setInterval(report, 5000);
 
     // Configure crawler for product page scraping with optimized settings
     const crawler = new CheerioCrawler({
@@ -927,34 +928,16 @@ async function scrape(context: ScriptContext): Promise<void> {
       additionalMimeTypes: ['application/ld+json'],
 
       // Main request handler
-      requestHandler: async ({ request, $, log }) => {
-        const { url } = request;
-
-        log.info(`Processing product page: ${url}`);
-
-        try {
-          // Extract product data
-          const productData = await extractProductData($, url);
-
-          if (productData) {
-            // Apply filtering
-            if (productPassesFilters(productData, context)) {
-              // Send observations immediately so worker receipt matches the page fetch.
-              console.log(JSON.stringify(productData));
-              processedCount++;
-              batchCount = Math.ceil(processedCount / batchSize);
-
-              // Report progress every 10 products
-              if (processedCount % 10 === 0) {
-                logProgress(`Processed ${processedCount}/${totalUrls} products`, 2);
-              }
-            }
-          } else {
-            log.info(`Failed to extract product data from ${url}`);
-          }
-        } catch (error) {
-          logError(`Error processing product ${url}`, error);
+      requestHandler: async ({ request, $ }) => {
+        const product = await extractProductData($, request.url, skipped);
+        if (product && productPassesFilters(product, context)) {
+          // Send observations immediately so worker receipt matches the page fetch.
+          console.log(JSON.stringify(product));
+          accepted++;
+        } else if (product) {
+          skipped.filtered++;
         }
+        handled++;
       },
 
       // Handle failed requests
@@ -971,10 +954,15 @@ async function scrape(context: ScriptContext): Promise<void> {
       // Clear the progress interval
       clearInterval(progressInterval);
     }
-    if (!processedCount) throw new Error('No valid product prices collected');
-    if (failedRequests) throw new Error('Incomplete collection: ' + failedRequests + ' failed requests');
-
-    logProgress(`Crawler finished. Processed ${processedCount} products in ${batchCount} batches.`, 2);
+    report();
+    logProgress('Collection summary: ' + JSON.stringify({
+      discovered: productUrls.length, duplicates: productUrls.length - queued,
+      queued, handled, failedRequests, accepted, skipped
+    }), 2);
+    if (failedRequests || handled !== queued || skipped.extractionError) {
+      throw new Error(`Incomplete collection: ${failedRequests} failed requests, ${skipped.extractionError} extraction errors, ${handled} of ${queued} pages handled`);
+    }
+    if (!accepted) throw new Error('No valid product prices collected');
 
   } catch (error) {
     logError("Error in web scraping", error);

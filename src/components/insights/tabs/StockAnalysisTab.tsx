@@ -180,7 +180,7 @@ export default function StockAnalysisTab({ competitors = [] }: Props) {
         <TabsContent value={view} className="space-y-4 pt-2">
           <p className="text-sm leading-6 text-muted-foreground">
             {live
-              ? 'Each listing is a product at one competitor. Stock reflects the last recorded change. Pre-orders and unknown availability are counted separately. Prices require verification within 72 hours.'
+              ? 'Each listing is a product at one competitor. Stock reflects the last recorded change. Lead times include back orders and upcoming items. Unknown availability is counted separately. Prices require verification within 72 hours.'
               : view === 'turnover'
                 ? 'Turnover is measured declines divided by average measured quantity in the period, per listing. Dead stock requires sufficient history at period end. Fast movers exceed 10 units per day, medium movers exceed 3.'
                 : 'Estimated sales use recorded drops between two known stock quantities. They can include adjustments or transfers. Value uses each competitor’s last recorded SEK price at the time of the decline. Daily averages include all selected days.'}

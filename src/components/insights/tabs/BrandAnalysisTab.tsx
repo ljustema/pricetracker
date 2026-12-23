@@ -139,9 +139,14 @@ const BrandAnalysisTab: React.FC = () => {
     return () => controller.abort();
   }, [selectedCompetitor, retry]);
 
-  const handleBrandClick = (brandName: string) => {
-    const url = `/app-routes/products?brand=${encodeURIComponent(brandName)}`;
-    window.open(url, '_blank');
+  // Products resolves canonical brand names to exact IDs. Its comparison
+  // filter requires an own price, which opportunity brands do not have.
+  const openProducts = (brand: string, scope: 'compared' | 'opportunity' | 'all') => {
+    const params = new URLSearchParams({ brand });
+    if (selectedCompetitor !== 'all') params.set('competitor', selectedCompetitor);
+    if (scope === 'compared') params.set('our_products_with_competitor_prices', 'true');
+    if (scope === 'opportunity') params.set('not_our_products', 'true');
+    window.open('/app-routes/products?' + params, '_blank', 'noopener,noreferrer');
   };
 
   const handleExport = async (type: 'brands-without-prices' | 'cross-docking' | 'trending') => {
@@ -220,37 +225,12 @@ const BrandAnalysisTab: React.FC = () => {
     ).length
   };
 
-  if (isLoading) {
-    return (
-      <div className="space-y-6">
-        <div className="text-center py-8">
-          <div className="animate-spin rounded-full h-8 w-8 border-b-2 border-blue-600 mx-auto"></div>
-          <p className="mt-2 text-sm text-gray-500">Loading brand analysis data...</p>
-        </div>
-      </div>
-    );
-  }
-
-  if (error) {
-    return (
-      <div className="space-y-6">
-        <div className="text-center py-8">
-          <p className="text-red-600 font-medium">Error loading brand analysis data</p>
-          <p className="text-sm text-gray-500 mt-1">{error}</p>
-          <Button onClick={() => setRetry(value => value + 1)} className="mt-4">
-            Try Again
-          </Button>
-        </div>
-      </div>
-    );
-  }
-
   return (
     <div className="space-y-6">
-      {/* Brand Price Competitiveness Trend Chart */}
+      {/* Keep the independent brand/date selection mounted during competitor requests. */}
       <BrandPriceCompetitivenessTrendChart
         title="Brand Price Competitiveness Trends"
-        description="Historical price competitiveness trends with brand filtering capability"
+        description="Historical price comparisons against all competitors for the selected brand and dates."
       />
 
       {/* Filter Section */}
@@ -261,7 +241,7 @@ const BrandAnalysisTab: React.FC = () => {
             <div className="flex items-center gap-4">
               <div className="flex items-center gap-2">
                 <Filter className="h-4 w-4" />
-                <Select value={selectedCompetitor} onValueChange={setSelectedCompetitor}>
+                <Select value={selectedCompetitor} onValueChange={setSelectedCompetitor} disabled={!competitors.length}>
                   <SelectTrigger className="w-48">
                     <SelectValue placeholder="Select competitor" />
                   </SelectTrigger>
@@ -283,38 +263,50 @@ const BrandAnalysisTab: React.FC = () => {
         </CardHeader>
       </Card>
 
-      {/* Overview Cards */}
-      <BrandOverviewCards
-        competitivenessData={competitivenessSummary}
-        opportunityData={opportunitySummary}
-        pressureData={pressureSummary}
-        isLoading={false}
-        onBrandClick={handleBrandClick}
-      />
+      {isLoading ? (
+        <div className="text-center py-8" role="status">
+          <div className="animate-spin rounded-full h-8 w-8 border-b-2 border-blue-600 mx-auto"></div>
+          <p className="mt-2 text-sm text-gray-500">Loading brand analysis data...</p>
+        </div>
+      ) : error ? (
+        <div className="text-center py-8" role="alert">
+          <p className="text-red-600 font-medium">{error}</p>
+          <Button onClick={() => setRetry(value => value + 1)} className="mt-4">
+            Try Again
+          </Button>
+        </div>
+      ) : (
+        <>
+          {/* Overview Cards */}
+          <BrandOverviewCards
+            competitivenessData={competitivenessSummary}
+            opportunityData={opportunitySummary}
+            pressureData={pressureSummary}
+            onBrandClick={brand => openProducts(brand, 'compared')}
+          />
 
-      {/* Brand Competitiveness Table */}
-      <BrandCompetitivenessTable
-        data={competitivenessData}
-        isLoading={false}
-        onBrandClick={handleBrandClick}
-      />
+          {/* Brand Competitiveness Table */}
+          <BrandCompetitivenessTable
+            data={competitivenessData}
+            onBrandClick={brand => openProducts(brand, 'compared')}
+          />
 
-      {/* Brand Price Pressure Section */}
-      <BrandPricePressureSection
-        data={pricePressureData}
-        isLoading={false}
-        onBrandClick={handleBrandClick}
-      />
+          {/* Brand Price Pressure Section */}
+          <BrandPricePressureSection
+            data={pricePressureData}
+            onBrandClick={brand => openProducts(brand, 'all')}
+          />
 
-      {/* Brand Opportunities Section */}
-      <BrandOpportunitiesSection
-        brandsWithoutPricesData={brandsWithoutPricesData}
-        crossDockingData={crossDockingData}
-        trendingBrandsData={trendingBrandsData}
-        isLoading={false}
-        onBrandClick={handleBrandClick}
-        onExport={handleExport}
-      />
+          {/* Brand Opportunities Section */}
+          <BrandOpportunitiesSection
+            brandsWithoutPricesData={brandsWithoutPricesData}
+            crossDockingData={crossDockingData}
+            trendingBrandsData={trendingBrandsData}
+            onBrandClick={brand => openProducts(brand, 'opportunity')}
+            onExport={handleExport}
+          />
+        </>
+      )}
     </div>
   );
 };

@@ -47,7 +47,7 @@ function MarginTable({ report }: { report: MarginReport }) {
   const summary = [
     ['Products with cost data', integer.format(count) + ' / ' + integer.format(report.total)],
     ['Missing cost', integer.format(report.total - count)],
-    ['Below target now', valid ? integer.format(below.length) : '—'],
+    ['Below target at imported price', valid ? integer.format(below.length) : '—'],
     ['Below target at a lower competing price', valid ? integer.format(atRisk.length) : '—'],
   ];
 
@@ -57,7 +57,7 @@ function MarginTable({ report }: { report: MarginReport }) {
         <CardHeader className="pb-3">
           <CardTitle>Estimated gross margin</CardTitle>
           <p className="text-sm text-muted-foreground">
-            Retail prices include VAT. Costs exclude VAT and come from the catalog or the latest listed price
+            Imported retail prices include VAT and reflect the date shown. Costs exclude VAT and come from the catalog or the latest listed price
             from a single active supplier. Products without a reliable cost are excluded. Shipping and overhead are excluded.
           </p>
         </CardHeader>
@@ -93,7 +93,7 @@ function MarginTable({ report }: { report: MarginReport }) {
             <CardTitle>Product margins</CardTitle>
             <p className="text-sm text-muted-foreground">
               Lowest margins first. The minimum gross price is rounded up to a whole {report.currency}.
-              The comparison uses the lowest price verified in the last 72 hours. It does not predict a shop discount.
+              The comparison uses the lowest price verified in the last 72 hours. Actual shop discounts depend on the matching rules.
             </p>
           </CardHeader>
           <CardContent className="space-y-4">
@@ -113,7 +113,7 @@ function MarginTable({ report }: { report: MarginReport }) {
                 <select className="mt-1 block h-10 rounded-md border bg-background px-3" value={view}
                   onChange={e => { setView(e.target.value); setPage(0); }}>
                   <option value="all">All products with cost</option>
-                  <option value="below">Below target now</option>
+                  <option value="below">Below target at imported price</option>
                   <option value="risk">Below target if matched</option>
                 </select>
               </label>

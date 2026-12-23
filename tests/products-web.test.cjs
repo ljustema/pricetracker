@@ -243,6 +243,65 @@ test('scraper widget schedules one poll per update, exposes queue cancellation a
   assert.equal(timers.size, 0);
 });
 
+test('scraper progress keeps page counts separate from products and confirms completion only after success', async t => {
+  const { root, container } = await mount(t);
+  const timers = new Set();
+  const completed = [];
+  let snapshot;
+  const { default: Progress } = load('components/scrapers/scraper-run-progress.tsx', {
+    'next/dynamic': { default: () => () => null },
+    '../ui/dialog': { Dialog: () => null, DialogContent: 'div', DialogHeader: 'div', DialogTitle: 'div', DialogTrigger: 'div' },
+    '../ui/button': { Button: 'button' },
+    'lucide-react': require('lucide-react'),
+    '@/lib/services/scraper-client-service': { ScraperClientService: { async getScraperRunStatus() { return snapshot; } } },
+  }, {
+    setTimeout(callback) { timers.add(callback); return callback; },
+    clearTimeout(callback) { timers.delete(callback); },
+  });
+  const render = async (status, overrides = {}) => {
+    snapshot = {
+      status, productCount: 5571, currentPhase: 2, currentBatch: 14642, totalBatches: 14642,
+      progressMessages: [], elapsedTime: 900000, isComplete: false, errorMessage: null, ...overrides,
+    };
+    await React.act(async () => root.render(React.createElement(Progress, {
+      scraperId: 's', runId: 'r', onComplete: (ok, count) => completed.push([ok, count]),
+    })));
+    return container.textContent;
+  };
+  const percentage = () => container.querySelector('[role="progressbar"]')?.getAttribute('aria-valuenow');
+  assert.match(await render('running', { currentBatch: 7321 }), /7321 of 14642/);
+  assert.equal(percentage(), '50');
+  assert.match(container.textContent, /Products found:\s*5571/);
+  assert.doesNotMatch(container.textContent, /5571 of 14642/);
+  await render('running', { currentBatch: 2, totalBatches: 8, productCount: 30 });
+  assert.equal(percentage(), '25');
+  await render('running', { currentBatch: 14641 });
+  assert.equal(percentage(), '99');
+  assert.match(await render('running'), /Waiting for the final result/);
+  assert.equal(percentage(), undefined);
+  assert.equal(timers.size, 1);
+  assert.deepEqual(completed, []);
+
+  assert.match(await render('completed'), /Scrape completed successfully/);
+  assert.equal(percentage(), '100');
+  assert.match(container.textContent, /Pages or items processed:\s*14642 of 14642/);
+  assert.match(container.textContent, /Products found:\s*5571/);
+  assert.equal(timers.size, 0);
+  assert.deepEqual(completed, [[true, 5571]]);
+
+  // The final sample can be missing on scrapers that report every tenth page.
+  assert.match(await render('success', { currentBatch: 14640 }), /Last reported progress:\s*14640 of 14642/);
+  assert.equal(percentage(), undefined);
+  assert.match(await render('completed', { totalBatches: null, productCount: 0 }), /Scrape completed successfully/);
+  assert.doesNotMatch(container.textContent, / of |NaN/);
+  for (const status of ['partial', 'failed', 'stopped', 'cancelled']) {
+    assert.doesNotMatch(await render(status), /100%|completed successfully/);
+    assert.equal(percentage(), undefined);
+    assert.equal(timers.size, 0);
+    assert.deepEqual(completed.at(-1), [false, 5571]);
+  }
+});
+
 test('changing filters cancels old responses, preserves new products and does not reload prices for a view change', async t => {
   const { root, container } = await mount(t);
   const pending = [];

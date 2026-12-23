@@ -7,12 +7,12 @@ const cheerio = require('cheerio');
 const site = 'https://www.ljusochmiljo.se';
 const file = 'scrapers/ljus-och-miljo.ts';
 
-function load(fetch) {
+function load(fetch, overrides = {}) {
   const script = fs.readFileSync(file, 'utf8').split('// Process command line arguments')[0];
   const compiled = ts.transpileModule(script, {
     compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 }
   }).outputText;
-  const ctx = { URL, fetch, AbortSignal, exports: {}, require, console: { error() {} }, setTimeout: resolve => resolve() };
+  const ctx = { URL, fetch, AbortSignal, exports: {}, require, console: { error() {} }, setTimeout: resolve => resolve(), ...overrides };
   vm.runInNewContext(compiled, ctx);
   return ctx;
 }
@@ -58,4 +58,37 @@ test('prices must be unambiguous and positive SEK and have a product identifier'
     assert.equal(scraper.cleanPriceText(value), null);
   }
   assert.equal(scraper.cleanPriceText('125000'), 125000);
+});
+
+test('reports handled pages separately from valid prices and explains skipped URLs', async () => {
+  const responses = [index(1), '<urlset>' + [1,2,3,4].map(n => '<url><loc>' + url + n + '</loc></url>').join('') + '</urlset>'];
+  const logs = [], products = [], queue = [];
+  const html = [
+    '<div class="product-offer watchable"></div>',
+    '<div class="product-stock-status product-stock-status-13"></div>',
+    '<div class="product-name">Frakt</div><div class="product-price"><span class="price"><span class="amount">99</span></span></div>',
+    '<script type="application/ld+json">{"@type":"Product","name":"Lamp","gtin":"7330566402486","offers":{"price":89,"priceCurrency":"SEK"}}</script>'
+  ];
+  const crawlee = {
+    RequestQueue: { async open() { return { async addRequest(req) { queue.push(req); return {wasAlreadyPresent:false}; } }; } },
+    CheerioCrawler: class {
+      constructor(spec) { this.spec = spec; }
+      async run() {
+        for (const [i, request] of queue.entries()) await this.spec.requestHandler({ request, $:cheerio.load(html[i]) });
+      }
+    }
+  };
+  const ctx = load(async () => new Response(responses.shift()), {
+    console: { error: x => logs.push(x), log: x => products.push(JSON.parse(x)) },
+    setInterval: () => 1, clearInterval: () => {},
+    require: name => name === 'crawlee' ? crawlee : require(name)
+  });
+  ctx.configureCrawleeStorage = () => {};
+  await ctx.scrape({});
+  assert.equal(products.length,1);
+  assert.ok(logs.some(l=>l.includes('Pages: 4/4 | Prices: 1')));
+  const stats=JSON.parse(logs.find(l=>l.includes('Collection summary: ')).split('Collection summary: ')[1]);
+  assert.deepEqual(stats.skipped,{watchOnly:1,discontinued:1,missingName:0,invalidPrice:0,missingIdentifier:1,filtered:0,extractionError:0});
+  assert.equal(stats.handled,4);
+  assert.equal(stats.accepted,1);
 });

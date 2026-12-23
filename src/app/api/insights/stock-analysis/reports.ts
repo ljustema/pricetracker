@@ -79,7 +79,7 @@ const columns: Record<View, Column[]> = {
     ['total_products', 'Listings'],
     ['in_stock_products', 'In stock'],
     ['out_of_stock_products', 'Out of stock'],
-    ['preorder_products', 'Pre-order'],
+    ['preorder_products', 'Lead time / upcoming'],
     ['unknown_products', 'Unknown'],
     ['in_stock_percentage', 'In stock %', 'percent'],
     ['out_of_stock_percentage', 'Out of stock %', 'percent'],
@@ -322,7 +322,7 @@ export function report(
       ['totalProducts', 'Listings'],
       ['productsInStock', 'In stock'],
       ['productsOutOfStock', 'Out of stock'],
-      ['preorderProducts', 'Pre-order'],
+      ['preorderProducts', 'Lead time / upcoming'],
       ['unknownProducts', 'Unknown'],
     ];
     if (byBrand) {
@@ -361,13 +361,25 @@ export function report(
       distribution('Availability', {
         'In stock': inside,
         'Out of stock': outside,
-        'Pre-order': preorder,
+        'Lead time / upcoming': preorder,
         Unknown: unknown,
       }),
     ];
     const filter = params.get('stock_status');
     if (!byBrand && filter && filter !== 'all')
       rows = rows.filter((row) => String(row.availability).toLowerCase().replace(' ', '_') === filter);
+  }
+
+  // The SQL category combines back orders, stated delivery lead times and future launches.
+  // Keep the API filter key stable while presenting the broader label in tables and CSV.
+  if (['current-stock', 'brand-products', 'turnover'].includes(view)) {
+    rows = rows.map((item) => {
+      if (item.availability !== 'Pre-order' && item.stock_status !== 'Pre-order') return item;
+      const row = { ...item };
+      if (row.availability === 'Pre-order') row.availability = 'Lead time / upcoming';
+      if (row.stock_status === 'Pre-order') row.stock_status = 'Lead time / upcoming';
+      return row;
+    });
   }
 
   const sort = columns[view].some(([key]) => key === params.get('sort'))

@@ -146,7 +146,7 @@ export function StockReport({ view, query, path = view, onBrand }: TableProps) {
         ['all', 'All listings', 'totalProducts'],
         ['in_stock', 'In stock', 'productsInStock'],
         ['out_of_stock', 'Out of stock', 'productsOutOfStock'],
-        ['pre-order', 'Pre-order', 'preorderProducts'],
+        ['pre-order', 'Lead time / upcoming', 'preorderProducts'],
         ['unknown', 'Unknown', 'unknownProducts'],
       ]
     : view === 'turnover'

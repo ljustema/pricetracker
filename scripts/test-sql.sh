@@ -28,7 +28,8 @@ run_sql_suite tests/sql/competitor-price-freshness.fixture.sql \
   supabase/migrations/20261112170000_lampan_catalog_and_safe_matching.sql \
   tests/sql/competitor-catalog.test.sql tests/sql/own-import-matching.test.sql tests/sql/google-feed-package.test.sql
 run_sql_suite tests/sql/google-feed-finalize.test.sql
-run_sql_suite tests/sql/google-feed-matched-product.test.sql tests/sql/price-identity-export.test.sql
+run_sql_suite tests/sql/google-feed-matched-product.test.sql tests/sql/price-identity-export.test.sql \
+  tests/sql/competitor-identifier-conflicts.test.sql
 run_sql_suite tests/sql/scraper-run-lifecycle.test.sql
 run_sql_suite tests/sql/morning.fixture.sql supabase/migrations/20261223122000_price_matching_morning_status.sql tests/sql/morning.test.sql \
   tests/sql/partial-morning.fixture.sql supabase/migrations/20261223130000_partial_morning_export.sql \
@@ -38,3 +39,4 @@ run_sql_suite tests/sql/verified-insights.test.sql
 run_sql_suite tests/sql/product-insights.test.sql
 run_sql_suite tests/sql/insights-refresh.test.sql
 run_sql_suite tests/sql/stock-insights.test.sql
+run_sql_suite tests/sql/negative-stock.test.sql

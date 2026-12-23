@@ -90,6 +90,10 @@ test('missing stock and prices stay unknown and status filtering preserves all m
   assert.equal(result.summary.totalProducts, 4);
   assert.equal(result.summary.productsOutOfStock, 1);
   assert.equal(result.summary.preorderProducts, 1);
+  const future = reports.report('brand-products', listings, period, new URLSearchParams('stock_status=pre-order'));
+  assert.equal(future.total, 1);
+  assert.equal(future.data[0].availability, 'Lead time / upcoming');
+  assert.equal(listings[1].availability, 'Pre-order');
   assert.equal(result.summary.unknownProducts, 1);
   assert.equal(result.summary.totalInventoryValue, null);
   assert.equal(result.data[0].current_stock, null);
