@@ -4,6 +4,7 @@ import os
 import time
 import json
 import logging
+import math
 import sys
 from datetime import datetime, timezone
 from typing import Dict, Any, List, Optional
@@ -54,7 +55,7 @@ logger.propagate = False # Prevent duplicate logging if root logger is configure
 
 # --- Database Utilities ---
 
-def get_db_connection():
+def get_db_connection(max_retries=5, connect_timeout=30):
     """Establishes a connection to the PostgreSQL database with proper SSL and timeout configuration."""
     if not DATABASE_URL:
         # Use logger directly instead of log_event before logger might be fully configured
@@ -64,7 +65,7 @@ def get_db_connection():
     # Connection parameters for better stability with Supabase
     connection_params = {
         'dsn': DATABASE_URL,
-        'connect_timeout': 30,  # 30 second connection timeout
+        'connect_timeout': connect_timeout,
         'keepalives_idle': 600,  # Start keepalives after 10 minutes of inactivity
         'keepalives_interval': 30,  # Send keepalive every 30 seconds
         'keepalives_count': 3,  # Drop connection after 3 failed keepalives
@@ -75,7 +76,6 @@ def get_db_connection():
     if 'supabase' in DATABASE_URL.lower():
         connection_params['sslmode'] = 'require'
 
-    max_retries = 5  # Increased from 3 to 5
     retry_delay = 1
 
     for attempt in range(max_retries):
@@ -228,7 +228,7 @@ def find_and_claim_job(conn):
                 sql_query = """
                     SELECT sr.id, sr.scraper_id, sr.user_id, sr.is_test_run, s.competitor_id, sr.created_at
                     FROM scraper_runs sr
-                    INNER JOIN scrapers s ON sr.scraper_id = s.id
+                    INNER JOIN scrapers s ON sr.scraper_id = s.id AND sr.user_id = s.user_id
                     WHERE sr.status IN ('pending', 'initializing')
                     AND (s.scraper_type = 'python' OR s.scraper_type IS NULL) -- Also handle NULL type initially
                     ORDER BY
@@ -403,9 +403,9 @@ def update_job_status(conn, run_id: str, status: str, error_message: Optional[st
     cursor = None
     try:
         # Ensure connection is valid
+        original_connection = conn
         conn = validate_and_reconnect_if_needed(conn)
-        if new_connection is False:  # Only set to True if we created a new connection
-            new_connection = False
+        new_connection = conn is not original_connection
 
         # Start building the SQL update query
         update_fields = ["status = %s"]
@@ -453,7 +453,7 @@ def update_job_status(conn, run_id: str, status: str, error_message: Optional[st
         sql = f"""
             UPDATE scraper_runs
             SET {", ".join(update_fields)}
-            WHERE id = %s
+            WHERE id = %s AND status = 'running'
         """
         params.append(run_id)
 
@@ -461,7 +461,11 @@ def update_job_status(conn, run_id: str, status: str, error_message: Optional[st
         cursor = conn.cursor()
         log_event("DEBUG", "DB_QUERY", run_id, f"Executing SQL: {sql} with params: {params}")
         cursor.execute(sql, params)
+        updated = cursor.rowcount
         conn.commit()
+        if updated != 1:
+            log_event("INFO", "JOB_STATUS_UPDATE", run_id, "Run is no longer active, leaving status unchanged.")
+            return False
 
         log_event("INFO", "JOB_STATUS_UPDATE", run_id, f"Updated job status to {status}")
         return True
@@ -484,7 +488,21 @@ def update_job_status(conn, run_id: str, status: str, error_message: Optional[st
 
 # --- Product Saving ---
 
-def save_temp_competitors_scraped_data(conn, run_id: str, user_id: str, competitor_id: str, products: List[Dict[str, Any]]) -> int:
+def valid_product(product: Any) -> bool:
+    if not isinstance(product, dict) or not isinstance(product.get('name'), str) or not product['name'].strip():
+        return False
+    value = product.get('competitor_price')
+    if isinstance(value, bool):
+        return False
+    try:
+        price = float(value)
+        return math.isfinite(price) and price > 0
+    except (ValueError, TypeError, OverflowError):
+        return False
+
+
+def save_temp_competitors_scraped_data(conn, run_id: str, user_id: str, competitor_id: str,
+                                       products: List[Dict[str, Any]], scraper_id: str, scraped_at: datetime) -> int:
     """
     Saves a list of scraped products to the database with batching and retries.
     Relies on DB trigger 'record_price_change' for product matching and price change recording.
@@ -497,16 +515,10 @@ def save_temp_competitors_scraped_data(conn, run_id: str, user_id: str, competit
 
     products_to_insert = []
     for p in products:
-        # Basic validation/defaults before insertion
-        if not isinstance(p, dict) or not p.get('name') or p.get('competitor_price') is None:
-             log_event("WARN", "DB_INSERT_PREP", run_id, f"Skipping invalid product data structure: {str(p)[:100]}")
-             continue
-        try:
-            # Ensure price is a valid number
-            price = float(p['competitor_price'])
-        except (ValueError, TypeError):
-             log_event("WARN", "DB_INSERT_PREP", run_id, f"Skipping product with invalid price '{p.get('competitor_price')}': {p.get('name')}")
-             continue
+        if not valid_product(p):
+            log_event("WARN", "DB_INSERT_PREP", run_id, "Skipping product with invalid name or price.")
+            continue
+        price = float(p['competitor_price'])
 
         # Extract raw_data if present
         raw_data = p.get('raw_data')
@@ -531,7 +543,7 @@ def save_temp_competitors_scraped_data(conn, run_id: str, user_id: str, competit
 
         products_to_insert.append((
             user_id,
-            # run_id, # Removed: scraper_run_id column does not exist in temp_competitors_scraped_data
+            scraper_id,
             competitor_id,
             p.get('name'),
             price,
@@ -546,7 +558,7 @@ def save_temp_competitors_scraped_data(conn, run_id: str, user_id: str, competit
             stock_status, # Stock status
             availability_date, # Availability date
             raw_stock_data_json, # Raw stock data as JSON
-            datetime.now(timezone.utc) # scraped_at timestamp
+            scraped_at
         ))
 
     if not products_to_insert:
@@ -573,17 +585,33 @@ def save_temp_competitors_scraped_data(conn, run_id: str, user_id: str, competit
                     attempt += 1
                     try:
                         log_event("DEBUG", "DB_INSERT", run_id, f"Attempt {attempt}/{MAX_RETRIES} inserting chunk {chunk_number} ({len(chunk)} products)...")
+                        # Recheck on every chunk and retry. Holding the run row until
+                        # commit ensures a concurrent stop cannot race this insert.
+                        cur.execute("""
+                            SELECT 1 FROM scraper_runs sr
+                            JOIN scrapers s ON s.id = sr.scraper_id AND s.user_id = sr.user_id
+                            WHERE sr.id = %s AND sr.status = 'running' AND sr.is_test_run IS NOT TRUE
+                              AND sr.user_id = %s AND sr.scraper_id = %s AND s.competitor_id = %s
+                            FOR UPDATE OF sr
+                        """, (run_id, user_id, scraper_id, competitor_id))
+                        if not cur.fetchone():
+                            conn.rollback()
+                            log_event("WARN", "DB_INSERT", run_id, "Run no longer eligible for price writes.")
+                            return inserted_count
+
                         # Use execute_values for efficient batch insertion
                         sql = """
                             INSERT INTO temp_competitors_scraped_data (
-                                user_id, competitor_id, name, competitor_price, currency_code,
+                                user_id, scraper_id, competitor_id, name, competitor_price, currency_code,
                                 competitor_url, image_url, sku, brand, ean, raw_data,
                                 stock_quantity, stock_status, availability_date, raw_stock_data, scraped_at
                             ) VALUES %s
                         """
                         psycopg2.extras.execute_values(cur, sql, chunk, page_size=len(chunk))
-                        conn.commit() # Commit after each successful chunk insert
-                        inserted_count += len(chunk)
+                        # One SQL statement per chunk, so rowcount covers every row.
+                        saved = cur.rowcount
+                        conn.commit()
+                        inserted_count += max(saved, 0)
                         log_event("INFO", "DB_INSERT", run_id, f"Successfully inserted chunk {chunk_number}. Total inserted so far: {inserted_count}")
                         success = True
                     except psycopg2.Error as e:
@@ -636,6 +664,7 @@ def process_job(conn, job):
     error_details = None
     product_count = 0
     products_buffer = []
+    stderr_data = ''
     tmp_script_path = None # Initialize to ensure it's defined in finally block
 
     # Ensure DB connection is active at the start
@@ -691,14 +720,12 @@ def process_job(conn, job):
                     active_brand_ids = [row['id'] for row in brands]
                     log_event("INFO", "SETUP", run_id, f"Fetched {len(active_brand_names)} active brands for filtering.")
             except Exception as e:
-                log_event("WARN", "SETUP", run_id, f"Failed to fetch active brands: {e}. Proceeding without brand filter.")
-                # Consider reconnecting if connection error
-                active_brand_ids = []
+                raise RuntimeError("Could not load active brand filter") from e
 
         if scrape_only_own_products:
             try:
                 with conn.cursor(cursor_factory=psycopg2.extras.DictCursor) as cur:
-                    cur.execute("SELECT ean, sku, brand, brand_id FROM products WHERE user_id = %s AND is_active = TRUE;", (user_id,))
+                    cur.execute("SELECT ean, sku, brand, brand_id FROM products WHERE user_id = %s AND is_active = TRUE AND our_retail_price IS NOT NULL;", (user_id,))
                     products = cur.fetchall()
                     own_product_eans = [row['ean'] for row in products if row['ean']]
                     own_product_sku_brands = [{
@@ -708,8 +735,7 @@ def process_job(conn, job):
                     } for row in products if row['sku'] and (row['brand'] or row['brand_id'])]
                     log_event("INFO", "SETUP", run_id, f"Fetched {len(own_product_eans)} EANs and {len(own_product_sku_brands)} SKU/Brand pairs for filtering.")
             except Exception as e:
-                log_event("WARN", "SETUP", run_id, f"Failed to fetch own products: {e}. Proceeding without own product filter.")
-                # Consider reconnecting if connection error
+                raise RuntimeError("Could not load own-product filter") from e
 
         # Initialize active_brand_ids if not already defined
         if 'active_brand_ids' not in locals():
@@ -752,15 +778,18 @@ def process_job(conn, job):
 
             log_event("INFO", "SUBPROCESS_EXEC", run_id, f"Executing script: {tmp_script_path}")
             command = [sys.executable, tmp_script_path, 'scrape', f"--context={context_json}"]
-            # Debug: log working directory and environment proxies
-            log_event("DEBUG", "SUBPROCESS_SETUP", run_id, f"CWD: {os.getcwd()}, HTTP_PROXY={os.environ.get('HTTP_PROXY')}, HTTPS_PROXY={os.environ.get('HTTPS_PROXY')}")
             # Use project root as cwd for subprocess to ensure network/config consistency
             project_root = os.path.abspath(os.path.join(os.path.dirname(__file__), '../../../..'))
-            log_event("DEBUG", "SUBPROCESS_SETUP", run_id, f"Spawning subprocess with cwd={project_root}, command={command}")
+            log_event("DEBUG", "SUBPROCESS_SETUP", run_id, f"Spawning subprocess with cwd={project_root}")
             # Ensure the subprocess environment forces UTF-8 I/O
             sub_env = os.environ.copy()
             sub_env['PYTHONIOENCODING'] = 'utf-8'
 
+            # Finish the context reads before waiting up to two hours. communicate()
+            # buffers output, so launch is the conservative lower bound on acquisition.
+            conn.commit()
+            deadline = time.monotonic() + SCRIPT_TIMEOUT_SECONDS
+            scraped_at = datetime.now(timezone.utc)
             process = subprocess.Popen(
                 command,
                 stdout=subprocess.PIPE,
@@ -774,22 +803,44 @@ def process_job(conn, job):
                 universal_newlines=True # Ensure proper line ending handling
             )
 
-            # 4. Use communicate() to get all output at once - simpler and more reliable
+            # communicate retains buffered output between timeout slices.
+            # Only a confirmed cancellation or the overall deadline kills the child.
             log_event("INFO", "SUBPROCESS_EXEC", run_id, "Waiting for subprocess to complete...")
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    process.kill()
+                    stdout_data, stderr_data = process.communicate()
+                    raise TimeoutError(f"Script execution timed out after {SCRIPT_TIMEOUT_SECONDS} seconds.")
+                try:
+                    stdout_data, stderr_data = process.communicate(timeout=min(remaining, 10))
+                    break
+                except subprocess.TimeoutExpired:
+                    if time.monotonic() >= deadline:
+                        continue
 
-            try:
-                stdout_data, stderr_data = process.communicate(timeout=SCRIPT_TIMEOUT_SECONDS)
-                log_event("INFO", "SUBPROCESS_EXEC", run_id, f"Subprocess completed. Stdout length: {len(stdout_data)}, Stderr length: {len(stderr_data)}")
-            except subprocess.TimeoutExpired:
-                process.kill()
-                stdout_data, stderr_data = process.communicate()
-                log_event("ERROR", "SUBPROCESS_TIMEOUT", run_id, f"Script execution timed out after {SCRIPT_TIMEOUT_SECONDS} seconds.")
-                raise TimeoutError(f"Script execution timed out after {SCRIPT_TIMEOUT_SECONDS} seconds.")
+                try:
+                    # Keep connection retries short while the scraper is running.
+                    if conn.closed:
+                        conn = get_db_connection(max_retries=1, connect_timeout=3)
+                    with conn, conn.cursor() as cur:
+                        cur.execute("SET LOCAL statement_timeout = '3s'")
+                        cur.execute("SELECT status FROM scraper_runs WHERE id = %s", (run_id,))
+                        current = cur.fetchone()
+                except psycopg2.Error as db_err:
+                    log_event("WARN", "JOB_STATUS_CHECK", run_id, f"Could not check cancellation: {db_err}")
+                    continue
+
+                if current and current[0] in ('stopped', 'failed', 'cancelled'):
+                    process.kill()
+                    process.communicate()
+                    log_event("INFO", "SUBPROCESS_EXEC", run_id, f"Stopped subprocess for {current[0]} run.")
+                    return  # Keep the externally recorded status and discard buffered prices.
+
+            log_event("INFO", "SUBPROCESS_EXEC", run_id, f"Subprocess completed. Stdout length: {len(stdout_data)}, Stderr length: {len(stderr_data)}")
 
             # Process stdout (product JSONs)
-            product_count = 0
-            products_buffer = []
-            script_errors = []
+            invalid_count = 0
 
             if stdout_data:
                 log_event("INFO", "STDOUT_PROCESSING", run_id, f"Processing {len(stdout_data.splitlines())} lines from stdout")
@@ -803,13 +854,14 @@ def process_job(conn, job):
                     try:
                         product = json.loads(line)
                         # Basic validation of product structure
-                        if isinstance(product, dict) and product.get('name') and product.get('competitor_price') is not None:
+                        if valid_product(product):
                             products_buffer.append(product)
-                            product_count += 1
-                            log_event("INFO", "PRODUCT_PARSED", run_id, f"Successfully parsed product #{product_count}: {product.get('name')} @ {product.get('competitor_price')}")
                         else:
+                            invalid_count += 1
                             log_event("WARN", "SCRIPT_STDOUT", run_id, f"Skipping invalid product JSON structure: {line[:100]}...")
                     except json.JSONDecodeError as e:
+                        if line.startswith(('{', '[')):
+                            invalid_count += 1
                         log_event("WARN", "SCRIPT_STDOUT", run_id, f"Failed to decode JSON from stdout: {line[:100]}... Error: {e}")
             else:
                 log_event("WARN", "STDOUT_PROCESSING", run_id, "No stdout data received from subprocess")
@@ -832,7 +884,9 @@ def process_job(conn, job):
                     log_event("INFO", "SCRIPT_STDERR", run_id, line)
 
                     # Check for error patterns
-                    if any(error_pattern in line.lower() for error_pattern in ['error', 'exception', 'traceback', 'failed']):
+                    if not line.startswith('PROGRESS:') and any(
+                        pattern in line.lower() for pattern in ['error', 'exception', 'traceback', 'failed']
+                    ):
                         script_errors.append(line)
 
                     # Parse progress updates from stderr
@@ -866,32 +920,29 @@ def process_job(conn, job):
             else:
                 log_event("WARN", "STDERR_PROCESSING", run_id, "No stderr data received from subprocess")
 
-            # Save products in batches to the database
-            if len(products_buffer) >= DB_BATCH_SIZE:
-                log_event("INFO", "DB_BATCH_SAVE", run_id, f"Saving batch of {len(products_buffer)} products...")
+            # Keep genuine prices from partially successful scripts. A preview
+            # counts valid products only and never stages prices or observations.
+            expected = len(products_buffer)
+            if is_test_run:
+                product_count = expected
+            elif expected:
                 conn = validate_and_reconnect_if_needed(conn)
-                inserted = save_temp_competitors_scraped_data(conn, run_id, user_id, competitor_id, products_buffer)
-                log_event("INFO", "DB_BATCH_SAVE", run_id, f"Successfully inserted {inserted} products.")
-                products_buffer = [] # Clear buffer after saving
-
-            # Save any remaining products in the buffer after processing stdout
-            log_event("INFO", "FINAL_BATCH_CHECK", run_id, f"Checking for remaining products in buffer. Buffer size: {len(products_buffer)}, Total product count: {product_count}")
-            if products_buffer:
-                log_event("INFO", "DB_BATCH_SAVE", run_id, f"Saving final batch of {len(products_buffer)} products...")
-                # Ensure connection is valid before saving final batch
-                conn = validate_and_reconnect_if_needed(conn)
-                inserted = save_temp_competitors_scraped_data(conn, run_id, user_id, competitor_id, products_buffer)
-                log_event("INFO", "DB_BATCH_SAVE", run_id, f"Successfully inserted {inserted} products.")
-            else:
-                log_event("WARN", "FINAL_BATCH_CHECK", run_id, f"No products in buffer to save. Total products parsed during run: {product_count}")
+                product_count = save_temp_competitors_scraped_data(
+                    conn, run_id, user_id, competitor_id, products_buffer, scraper_id, scraped_at
+                )
 
             # 5. Check exit code after processing all output
             exit_code = process.returncode
             log_event("INFO", "SUBPROCESS_EXEC", run_id, f"Script finished with exit code: {exit_code}")
 
             if exit_code == 0:
-                # Even with exit code 0, check if the script logged errors to stderr
-                if script_errors:
+                if not expected:
+                    error_msg = "Scraper returned no products with valid prices."
+                elif product_count != expected:
+                    error_msg = f"Saved only {product_count}/{expected} valid products."
+                elif invalid_count:
+                    error_msg = f"Scraper returned {invalid_count} invalid product row(s)."
+                elif script_errors:
                     final_status = 'failed' # Mark as failed if script explicitly reported errors
                     error_msg = f"Script finished successfully (exit code 0) but reported errors via stderr."
                     error_details = "\n".join(script_errors)
@@ -1011,7 +1062,6 @@ def main():
             log_event("WARN", "SETUP", None,
                      f"Initial database connection attempt {init_retry_count}/{max_init_retries} failed: {e}. "
                      f"Retrying in {backoff_time} seconds...")
-            log_event("DEBUG", "SETUP", None, f"DATABASE_URL used: {DATABASE_URL}")
             time.sleep(backoff_time)
 
     if not init_success:
@@ -1048,7 +1098,7 @@ def main():
                         cur.execute("""
                             SELECT COUNT(*) as pending_count
                             FROM scraper_runs sr
-                            INNER JOIN scrapers s ON sr.scraper_id = s.id
+                            INNER JOIN scrapers s ON sr.scraper_id = s.id AND sr.user_id = s.user_id
                             WHERE sr.status IN ('pending', 'initializing')
                             AND (s.scraper_type = 'python' OR s.scraper_type IS NULL)
                         """)

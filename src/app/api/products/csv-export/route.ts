@@ -26,7 +26,7 @@ export async function POST(request: NextRequest) {
     const session = await getServerSession(authOptions);
 
     // Check if the user is authenticated
-    if (!session?.user) {
+    if (!session?.user?.id) {
       return NextResponse.json(
         { error: "Unauthorized" },
         { status: 401 }
@@ -96,7 +96,8 @@ export async function POST(request: NextRequest) {
     };
 
     // Fetch all products using pagination
-    let allProducts: ProductForExport[] = [];
+    const allProducts: ProductForExport[] = [];
+    const seen = new Set<string>();
     let currentPage = 1;
     let totalPages = 1;
     const pageSize = 1000; // Maximum page size
@@ -119,12 +120,19 @@ export async function POST(request: NextRequest) {
         );
       }
 
-      // The RPC function returns a JSON object like { "data": [], "totalCount": 0 }
-      const pageData = rpcResult?.data || [];
-      const totalCount = rpcResult?.totalCount || 0;
-
-      // Add this page's products to our collection
-      allProducts = [...allProducts, ...pageData];
+      const pageData: ProductForExport[] = rpcResult?.data ?? [];
+      const totalCount = Number(rpcResult?.totalCount);
+      if (!Number.isSafeInteger(totalCount) || totalCount < 0 || !Array.isArray(pageData) ||
+          pageData.length !== Math.min(pageSize, totalCount - allProducts.length)) {
+        throw new Error('Incomplete product list. Please retry the export.');
+      }
+      for (const product of pageData) {
+        if (!product.id || seen.has(product.id)) {
+          throw new Error('Product list changed during export. Please try again.');
+        }
+        seen.add(product.id);
+        allProducts.push(product);
+      }
 
       // Calculate total pages
       totalPages = Math.ceil(totalCount / pageSize);
@@ -143,337 +151,130 @@ export async function POST(request: NextRequest) {
 
     // Note: our_wholesale_price is now included in get_products_filtered RPC function
 
-    // Get custom fields for this user
-    const { error: customFieldsError } = await supabase
-      .from('product_custom_fields')
-      .select('id, field_name')
-      .eq('user_id', userId)
-      .order('field_name');
+    const productIds = data.map(product => product.id);
+    const customFieldMap = new Map<string, Map<string, string>>();
+    const sourceTypes: string[] = [];
+    if (body.includeCompetitorFields) sourceTypes.push('competitor');
+    if (body.includeSupplierFields) sourceTypes.push('supplier');
 
-    if (customFieldsError) {
-      // Error fetching custom fields - continue without them
-    }
-
-    // Get custom field values for all products
-    const productIds = data.map(p => p.id);
-
-    // Fetch custom field values in batches to avoid "414 Request-URI Too Large" error
-    const customFieldMap = new Map();
-    const batchSize = 100; // Process 100 product IDs at a time
-
-    for (let i = 0; i < productIds.length; i += batchSize) {
-      const batchIds = productIds.slice(i, i + batchSize);
-
-      let query = supabase
-        .from('product_custom_field_values')
-        .select(`
-          product_id,
-          custom_field_id,
-          value,
-          product_custom_fields (
-            field_name
-          )
-        `)
-        .in('product_id', batchIds)
-        .not('value', 'is', null) // Only get records with actual values
-        .neq('value', ''); // Exclude empty strings
-
-      // Add source type filter based on checkboxes
-      const sourceTypes = [];
-      if (body.includeCompetitorFields === true) {
-        sourceTypes.push('competitor');
-      }
-      if (body.includeSupplierFields === true) {
-        sourceTypes.push('supplier');
-      }
-
-      // Only apply filter if at least one type is selected
-      if (sourceTypes.length > 0) {
-        query = query.in('source_type', sourceTypes);
-      } else {
-        // If no custom fields are selected, don't fetch any custom fields
-        // Use a UUID that doesn't exist instead of -1
-        query = query.eq('product_id', '00000000-0000-0000-0000-000000000000');
-      }
-
-      const { data: batchCustomFieldValues, error: customFieldError } = await query;
-
-      if (customFieldError) {
-        continue; // Continue with next batch even if one fails
-      }
-
-      // Process this batch's results
-      if (batchCustomFieldValues) {
-        batchCustomFieldValues.forEach((cfv: {
-          product_id: string;
-          custom_field_id: string;
-          value: string;
-          product_custom_fields: { field_name: string }[];
-        }) => {
-          if (!customFieldMap.has(cfv.product_id)) {
-            customFieldMap.set(cfv.product_id, new Map());
-          }
-          // Handle the nested structure from the join
-          const fieldName = (cfv.product_custom_fields as unknown as { field_name: string } | null)?.field_name;
-          if (fieldName && cfv.value && cfv.value.trim() !== '') {
-            customFieldMap.get(cfv.product_id)!.set(fieldName, cfv.value);
-          }
-        });
+    // Product IDs are scoped by get_products_filtered. Skip this entire query
+    // when the user requested the default export without custom fields.
+    for (let i = 0; sourceTypes.length && i < productIds.length; i += 100) {
+      for (let offset = 0; ; offset += 1000) {
+        const { data: fields, error } = await supabase
+          .from('product_custom_field_values')
+          .select('product_id, value, product_custom_fields(field_name)')
+          .in('product_id', productIds.slice(i, i + 100))
+          .in('source_type', sourceTypes)
+          .not('value', 'is', null)
+          .neq('value', '')
+          .order('id')
+          .range(offset, offset + 999);
+        if (error || !fields) throw new Error('Failed to export custom fields.');
+        for (const field of fields) {
+          const definition = field.product_custom_fields as unknown as { field_name: string } | null;
+          if (!definition?.field_name || !field.value?.trim()) continue;
+          const values = customFieldMap.get(field.product_id) || new Map<string, string>();
+          values.set(definition.field_name, field.value);
+          customFieldMap.set(field.product_id, values);
+        }
+        if (fields.length < 1000) break;
       }
     }
 
-    // Fetch competitor and supplier prices and stock if needed
-    const competitorPricesMap = new Map<string, Array<{
+    interface SourceRow {
+      product_id: string;
+      supplier_id?: string;
       competitor_id?: string;
       integration_id?: string;
-      product_id: string;
-      source_name: string;
-      new_price: number;
+      source_type?: string;
+      source_name?: string;
+      supplier_name?: string;
       new_competitor_price?: number;
-      new_our_retail_price?: number;
-      created_at: string;
-    }>>();
-    const supplierPricesMap = new Map<string, Array<{
-      supplier_id?: string;
-      integration_id?: string;
-      product_id: string;
-      source_name: string;
-      new_price: number;
       new_supplier_price?: number;
       new_supplier_recommended_price?: number;
-      created_at: string;
-    }>>();
-    const competitorStockMap = new Map<string, Array<{
-      competitor_id?: string;
-      integration_id?: string;
-      product_id: string;
-      source_name: string;
-      new_stock_quantity: number;
       current_stock_quantity?: number;
-      created_at: string;
-    }>>();
-    const supplierStockMap = new Map<string, Array<{
-      supplier_id?: string;
-      integration_id?: string;
-      product_id: string;
-      source_name: string;
-      supplier_name?: string;
-      integration_name?: string;
-      new_stock_quantity: number;
-      created_at: string;
-    }>>();
+      new_stock_quantity?: number;
+    }
+    const columns = new Map<string, Map<string, string>>();
+    const columnSources = new Map<string, string>();
 
-    if (body.includeCompetitorPrices || body.includeSupplierPrices || body.includeCompetitorStock || body.includeSupplierStock) {
-      // Get competitor prices using batch function in smaller chunks to avoid 1000 record limit
-      if (body.includeCompetitorPrices) {
-        try {
-          const pricesBatchSize = 500; // Smaller batch size to avoid hitting 1000 record limit
-          for (let i = 0; i < productIds.length; i += pricesBatchSize) {
-            const batchIds = productIds.slice(i, i + pricesBatchSize);
+    function addColumnValue(prefix: string, row: SourceRow, value: string) {
+      const supplier = prefix.startsWith('supplier_');
+      const id = supplier ? row.supplier_id : row.competitor_id;
+      const selection = supplier ? rpcParams.p_supplier_ids : rpcParams.p_competitor_ids;
+      if (!id || row.integration_id || row.source_type === 'integration' ||
+          (selection && !selection.includes(id))) return;
+      const name = row.supplier_name || row.source_name || (supplier ? 'Unknown_Supplier' : 'Unknown_Competitor');
+      const base = prefix + name.replace(/[^a-zA-Z0-9]/g, '_');
+      // Distinct stores may normalize to identical column names. Do not mix prices.
+      const key = columnSources.has(base) && columnSources.get(base) !== id ? base + '_' + id : base;
+      columnSources.set(key, id);
+      const values = columns.get(key) || new Map<string, string>();
+      values.set(row.product_id, value);
+      columns.set(key, values);
+    }
 
-            // Use filtered function if competitor filter is applied, otherwise use regular function
-            const competitorIds = rpcParams.p_competitor_ids;
-            const { data: allCompetitorPrices, error: competitorError } = await supabase
-              .rpc(competitorIds ? 'get_latest_competitor_prices_batch_filtered' : 'get_latest_competitor_prices_batch', {
-                p_user_id: userId,
-                p_product_ids: batchIds,
-                ...(competitorIds && { p_competitor_ids: competitorIds })
-              });
+    async function readBatch(name: string, ids: string[], add: (row: SourceRow) => void): Promise<void> {
+      const { data: rows, error, count } = await supabase.rpc(name, {
+        p_user_id: userId,
+        p_product_ids: ids,
+        ...(name.endsWith('_filtered') && { p_competitor_ids: rpcParams.p_competitor_ids }),
+      }, { count: 'exact' });
+      if (error || !Array.isArray(rows)) throw new Error('Failed to export prices or stock.');
+      // One product can have many prices. Split any batch truncated by PostgREST
+      // before writing it, including when the server omits a total count.
+      if ((count != null && count > rows.length) || (count == null && rows.length === 1000)) {
+        if (ids.length === 1) throw new Error('Too many prices or stock levels for a single product.');
+        const midpoint = Math.floor(ids.length / 2);
+        await readBatch(name, ids.slice(0, midpoint), add);
+        await readBatch(name, ids.slice(midpoint), add);
+        return;
+      }
+      rows.forEach(add);
+    }
 
-            if (competitorError) {
-              continue;
-            }
+    async function readBatches(name: string, add: (row: SourceRow) => void) {
+      for (let i = 0; i < productIds.length; i += 500) {
+        await readBatch(name, productIds.slice(i, i + 500), add);
+      }
+    }
 
-            if (allCompetitorPrices) {
-              // Filter out our own integration prices - only include actual competitor prices
-              const competitorPrices = allCompetitorPrices.filter((price: {
-                competitor_id?: string;
-                integration_id?: string;
-                product_id: string;
-                source_name: string;
-                new_price: number;
-                created_at: string;
-              }) =>
-                price.competitor_id && !price.integration_id
-              );
-
-              // Group by product_id
-              competitorPrices.forEach((price: {
-                competitor_id?: string;
-                integration_id?: string;
-                product_id: string;
-                source_name: string;
-                new_price: number;
-                created_at: string;
-              }) => {
-                if (!competitorPricesMap.has(price.product_id)) {
-                  competitorPricesMap.set(price.product_id, []);
-                }
-                competitorPricesMap.get(price.product_id)!.push(price);
-              });
-            }
+    if (body.includeCompetitorPrices) {
+      const name = rpcParams.p_competitor_ids
+        ? 'get_latest_competitor_prices_batch_filtered'
+        : 'get_latest_competitor_prices_batch';
+      await readBatches(name, row => {
+        // A missing competitor price must never fall back to our own retail price.
+        addColumnValue('competitor_price_', row, money(row.new_competitor_price));
+      });
+    }
+    if (body.includeSupplierPrices) {
+      await readBatches('get_latest_supplier_prices_batch', row => {
+        addColumnValue('supplier_price_', row, money(row.new_supplier_price));
+        addColumnValue('supplier_recommended_price_', row, money(row.new_supplier_recommended_price));
+      });
+    }
+    if (body.includeCompetitorStock) {
+      for (const productId of productIds) {
+        const { data: stock, error } = await supabase.rpc('get_latest_competitor_stock', {
+          p_user_id: userId,
+          p_product_id: productId,
+        });
+        if (error || !Array.isArray(stock)) throw new Error('Failed to export competitor stock.');
+        for (const row of stock) {
+          if (row.current_stock_quantity != null) {
+            addColumnValue('competitor_stock_', { ...row, product_id: productId }, String(row.current_stock_quantity));
           }
-        } catch (_error) {
-          // Error fetching competitor prices
         }
       }
-
-      // Get supplier prices using batch function in smaller chunks to avoid 1000 record limit
-      if (body.includeSupplierPrices) {
-        try {
-          const pricesBatchSize = 500; // Smaller batch size to avoid hitting 1000 record limit
-          for (let i = 0; i < productIds.length; i += pricesBatchSize) {
-            const batchIds = productIds.slice(i, i + pricesBatchSize);
-
-            const { data: allSupplierPrices, error: supplierError } = await supabase
-              .rpc('get_latest_supplier_prices_batch', {
-                p_user_id: userId,
-                p_product_ids: batchIds
-              });
-
-            if (supplierError) {
-              continue;
-            }
-
-            if (allSupplierPrices) {
-              // Filter out our own integration prices - only include actual supplier prices
-              const supplierPrices = allSupplierPrices.filter((price: {
-                supplier_id?: string;
-                integration_id?: string;
-                product_id: string;
-                source_name: string;
-                new_price: number;
-                created_at: string;
-              }) =>
-                price.supplier_id && !price.integration_id
-              );
-
-              // Group by product_id
-              supplierPrices.forEach((price: {
-                supplier_id?: string;
-                integration_id?: string;
-                product_id: string;
-                source_name: string;
-                new_price: number;
-                created_at: string;
-              }) => {
-                if (!supplierPricesMap.has(price.product_id)) {
-                  supplierPricesMap.set(price.product_id, []);
-                }
-                supplierPricesMap.get(price.product_id)!.push(price);
-              });
-            }
-          }
-        } catch (_error) {
-          // Error fetching supplier prices
+    }
+    if (body.includeSupplierStock) {
+      await readBatches('get_latest_supplier_stock_batch', row => {
+        if (row.new_stock_quantity != null) {
+          addColumnValue('supplier_stock_', row, String(row.new_stock_quantity));
         }
-      }
-
-      // Get competitor stock using individual queries
-      if (body.includeCompetitorStock) {
-        try {
-          // Fetch stock data for each product
-          for (const productId of productIds) {
-            const { data: productStock, error: stockError } = await supabase
-              .rpc('get_latest_competitor_stock', {
-                p_user_id: userId,
-                p_product_id: productId
-              });
-
-            if (stockError) {
-              continue;
-            }
-
-            if (productStock) {
-              // Filter out our own integration stock - only include actual competitor stock
-              const competitorStock = productStock.filter((stock: {
-                competitor_id?: string;
-                integration_id?: string;
-                product_id: string;
-                source_name: string;
-                new_stock_quantity: number;
-                current_stock_quantity?: number;
-                created_at: string;
-              }) =>
-                stock.competitor_id && !stock.integration_id
-              );
-
-              // Group by product_id
-              competitorStock.forEach((stock: {
-                competitor_id?: string;
-                integration_id?: string;
-                product_id: string;
-                source_name: string;
-                new_stock_quantity: number;
-                current_stock_quantity?: number;
-                created_at: string;
-              }) => {
-                if (!competitorStockMap.has(stock.product_id)) {
-                  competitorStockMap.set(stock.product_id, []);
-                }
-                competitorStockMap.get(stock.product_id)!.push(stock);
-              });
-            }
-          }
-        } catch (_error) {
-          // Error fetching competitor stock
-        }
-      }
-
-      // Get supplier stock using batch function in smaller chunks to avoid 1000 record limit
-      if (body.includeSupplierStock) {
-        try {
-          const stockBatchSize = 500; // Smaller batch size to avoid hitting 1000 record limit
-          for (let i = 0; i < productIds.length; i += stockBatchSize) {
-            const batchIds = productIds.slice(i, i + stockBatchSize);
-
-            const { data: allSupplierStock, error: supplierStockError } = await supabase
-              .rpc('get_latest_supplier_stock_batch', {
-                p_user_id: userId,
-                p_product_ids: batchIds
-              });
-
-            if (supplierStockError) {
-              continue;
-            }
-
-            if (allSupplierStock) {
-              // Filter out our own integration stock - only include actual supplier stock
-              const supplierStock = allSupplierStock.filter((stock: {
-                supplier_id?: string;
-                integration_id?: string;
-                product_id: string;
-                source_name: string;
-                supplier_name?: string;
-                integration_name?: string;
-                new_stock_quantity: number;
-                created_at: string;
-              }) =>
-                stock.supplier_id && !stock.integration_id
-              );
-
-              // Group by product_id
-              supplierStock.forEach((stock: {
-                supplier_id?: string;
-                integration_id?: string;
-                product_id: string;
-                source_name: string;
-                supplier_name?: string;
-                integration_name?: string;
-                new_stock_quantity: number;
-                created_at: string;
-              }) => {
-                if (!supplierStockMap.has(stock.product_id)) {
-                  supplierStockMap.set(stock.product_id, []);
-                }
-                supplierStockMap.get(stock.product_id)!.push(stock);
-              });
-            }
-          }
-        } catch (_error) {
-          // Error fetching supplier stock
-        }
-      }
+      });
     }
 
     // Define CSV headers - removed id, category, description as requested
@@ -490,88 +291,13 @@ export async function POST(request: NextRequest) {
       "updated_at"
     ];
 
-    // Add competitor price headers if any products have competitor prices
-    const competitorPriceHeaders = new Set<string>();
-
-
-    // Only add competitor price headers if competitor prices are requested
-    if (body.includeCompetitorPrices) {
-      // Use the competitorPricesMap to create headers instead of product.source_prices
-      competitorPricesMap.forEach(prices => {
-        prices.forEach(price => {
-          const competitorName = price.source_name || 'Unknown_Competitor';
-          const cleanName = competitorName.replace(/[^a-zA-Z0-9]/g, '_');
-          competitorPriceHeaders.add(`competitor_price_${cleanName}`);
-        });
-      });
+    const fieldNames = new Set<string>();
+    for (const fields of customFieldMap.values()) {
+      for (const name of fields.keys()) fieldNames.add(name);
     }
-
-
-
-    // Add custom field headers - only include fields that have values in the current result set
-    const customFieldHeaders: string[] = [];
-    const usedCustomFields = new Set<string>();
-
-    // Collect all custom field names that have values in the current products
-    customFieldMap.forEach(productFields => {
-      productFields.forEach((value: string, fieldName: string) => {
-        if (value && value.trim() !== '') {
-          usedCustomFields.add(fieldName);
-        }
-      });
-    });
-
-    // Convert to sorted array for consistent column order
-    customFieldHeaders.push(...Array.from(usedCustomFields).sort());
-
-    // Add supplier price headers if needed
-    const supplierPriceHeaders = new Set<string>();
-    if (body.includeSupplierPrices) {
-      supplierPricesMap.forEach(prices => {
-        prices.forEach(price => {
-          const supplierName = price.source_name || 'Unknown_Supplier';
-          const cleanName = supplierName.replace(/[^a-zA-Z0-9]/g, '_');
-          supplierPriceHeaders.add(`supplier_price_${cleanName}`);
-          supplierPriceHeaders.add(`supplier_recommended_price_${cleanName}`);
-        });
-      });
-    }
-
-    // Add competitor stock headers if needed - only for those with actual stock values
-    const competitorStockHeaders = new Set<string>();
-    if (body.includeCompetitorStock) {
-      competitorStockMap.forEach(stocks => {
-        stocks.forEach(stock => {
-          // Only add header if stock has a valid quantity value
-          if (stock.current_stock_quantity !== null && stock.current_stock_quantity !== undefined) {
-            const competitorName = stock.source_name || 'Unknown_Competitor';
-            const cleanName = competitorName.replace(/[^a-zA-Z0-9]/g, '_');
-            competitorStockHeaders.add(`competitor_stock_${cleanName}`);
-          }
-        });
-      });
-    }
-
-    // Add supplier stock headers if needed - only for those with actual stock values
-    const supplierStockHeaders = new Set<string>();
-    if (body.includeSupplierStock) {
-      supplierStockMap.forEach(stocks => {
-        stocks.forEach(stock => {
-          // Only add header if stock has a valid quantity value
-          if (stock.new_stock_quantity !== null && stock.new_stock_quantity !== undefined) {
-            const supplierName = stock.supplier_name || stock.integration_name || 'Unknown_Supplier';
-            const cleanName = supplierName.replace(/[^a-zA-Z0-9]/g, '_');
-            supplierStockHeaders.add(`supplier_stock_${cleanName}`);
-          }
-        });
-      });
-    }
-
-    // Combine all headers
-    const allHeaders = [...headers, ...Array.from(competitorPriceHeaders), ...Array.from(supplierPriceHeaders), ...Array.from(competitorStockHeaders), ...Array.from(supplierStockHeaders), ...customFieldHeaders];
-
-    // Build the CSV content
-    let csvContent = allHeaders.join(",") + "\n";
+    const customFieldHeaders = [...fieldNames].sort();
+    const allHeaders = [...headers, ...columns.keys(), ...customFieldHeaders];
+    let csvContent = allHeaders.map(escapeCsvValue).join(',') + '\n';
 
     // Add product rows
     data.forEach(product => {
@@ -581,100 +307,14 @@ export async function POST(request: NextRequest) {
         escapeCsvValue(product.ean),
         escapeCsvValue(product.brand),
         escapeCsvValue(product.image_url),
-        product.our_retail_price ? `"${String(product.our_retail_price).replace('.', ',')}"` : '',
-        product.our_wholesale_price ? `"${String(product.our_wholesale_price).replace('.', ',')}"` : '',
+        money(product.our_retail_price),
+        money(product.our_wholesale_price),
         product.is_active,
         product.created_at,
-        product.updated_at
+        product.updated_at,
       ];
 
-      // Add competitor prices
-      competitorPriceHeaders.forEach(header => {
-        const _competitorName = header.replace('competitor_price_', '').replace(/_/g, ' ');
-        let price = '';
-
-        // Use competitorPricesMap instead of product.source_prices
-        const productCompetitorPrices = competitorPricesMap.get(product.id) || [];
-        const matchingPrice = productCompetitorPrices.find(p => {
-          const priceName = (p.source_name || 'Unknown Competitor').replace(/[^a-zA-Z0-9]/g, '_');
-          return priceName === header.replace('competitor_price_', '');
-        });
-
-        if (matchingPrice?.new_competitor_price) {
-          price = `"${String(matchingPrice.new_competitor_price).replace('.', ',')}"`;
-        } else if (matchingPrice?.new_our_retail_price) {
-          // Fallback to our retail price if competitor price is not available
-          price = `"${String(matchingPrice.new_our_retail_price).replace('.', ',')}"`;
-        }
-
-        row.push(price);
-      });
-
-      // Add supplier prices
-      supplierPriceHeaders.forEach(header => {
-        let price = '';
-
-        if (header.includes('supplier_price_')) {
-          const productSupplierPrices = supplierPricesMap.get(product.id) || [];
-          const matchingPrice = productSupplierPrices.find(p => {
-            const priceName = (p.source_name || 'Unknown Supplier').replace(/[^a-zA-Z0-9]/g, '_');
-            return priceName === header.replace('supplier_price_', '');
-          });
-
-          if (matchingPrice?.new_supplier_price) {
-            price = `"${String(matchingPrice.new_supplier_price).replace('.', ',')}"`;
-          }
-        } else if (header.includes('supplier_recommended_price_')) {
-          const productSupplierPrices = supplierPricesMap.get(product.id) || [];
-          const matchingPrice = productSupplierPrices.find(p => {
-            const priceName = (p.source_name || 'Unknown Supplier').replace(/[^a-zA-Z0-9]/g, '_');
-            return priceName === header.replace('supplier_recommended_price_', '');
-          });
-
-          if (matchingPrice?.new_supplier_recommended_price) {
-            price = `"${String(matchingPrice.new_supplier_recommended_price).replace('.', ',')}"`;
-          }
-        }
-
-        row.push(price);
-      });
-
-      // Add competitor stock
-      competitorStockHeaders.forEach(header => {
-        const _competitorName = header.replace('competitor_stock_', '').replace(/_/g, ' ');
-        let stock = '';
-
-        // Use competitorStockMap
-        const productCompetitorStock = competitorStockMap.get(product.id) || [];
-        const matchingStock = productCompetitorStock.find(s => {
-          const stockName = (s.source_name || 'Unknown Competitor').replace(/[^a-zA-Z0-9]/g, '_');
-          return stockName === header.replace('competitor_stock_', '');
-        });
-
-        if (matchingStock?.current_stock_quantity !== null && matchingStock?.current_stock_quantity !== undefined) {
-          stock = String(matchingStock.current_stock_quantity);
-        }
-
-        row.push(stock);
-      });
-
-      // Add supplier stock
-      supplierStockHeaders.forEach(header => {
-        let stock = '';
-
-        const productSupplierStock = supplierStockMap.get(product.id) || [];
-        const matchingStock = productSupplierStock.find(s => {
-          const stockName = (s.supplier_name || s.integration_name || 'Unknown Supplier').replace(/[^a-zA-Z0-9]/g, '_');
-          return stockName === header.replace('supplier_stock_', '');
-        });
-
-        if (matchingStock?.new_stock_quantity !== null && matchingStock?.new_stock_quantity !== undefined) {
-          stock = String(matchingStock.new_stock_quantity);
-        }
-
-        row.push(stock);
-      });
-
+      for (const values of columns.values()) row.push(values.get(product.id) ?? '');
       // Add custom field values
       customFieldHeaders.forEach(fieldName => {
         const productCustomFields = customFieldMap.get(product.id);
@@ -687,7 +327,7 @@ export async function POST(request: NextRequest) {
 
     // Set the response headers for a CSV file download
     const headers_response = new Headers();
-    headers_response.set("Content-Type", "text/csv");
+    headers_response.set("Content-Type", "text/csv; charset=utf-8");
 
     // Create a simple filename with the date
     const today = new Date().toISOString().split("T")[0];
@@ -705,6 +345,10 @@ export async function POST(request: NextRequest) {
   }
 }
 
+function money(value: number | null | undefined) {
+  return value == null ? '' : '"' + String(value).replace('.', ',') + '"';
+}
+
 // Helper function to escape CSV values
 function escapeCsvValue(value: string | number | boolean | null | undefined): string {
   if (value === null || value === undefined) {
@@ -714,7 +358,7 @@ function escapeCsvValue(value: string | number | boolean | null | undefined): st
   const stringValue = String(value);
 
   // If the value contains commas, quotes, or newlines, wrap it in quotes
-  if (stringValue.includes(',') || stringValue.includes('"') || stringValue.includes('\n')) {
+  if (stringValue.includes(',') || stringValue.includes('"') || stringValue.includes('\n') || stringValue.includes('\r')) {
     // Double up any quotes within the value
     return `"${stringValue.replace(/"/g, '""')}"`;
   }

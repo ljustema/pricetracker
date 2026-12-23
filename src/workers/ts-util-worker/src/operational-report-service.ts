@@ -1,6 +1,6 @@
 import { createHash } from 'crypto';
+import type { SupabaseClient } from '@supabase/supabase-js';
 
-type SupabaseClient = any;
 type ReportMode = 'disabled' | 'daily' | 'issues_only';
 
 interface ReportSettings {
@@ -89,18 +89,18 @@ export class OperationalReportService {
     const since = new Date(Date.now() - DAY_MS).toISOString();
     const [scrapersResult, scraperRunsResult, integrationsResult, integrationRunsResult] = await Promise.all([
       this.supabase.from('scrapers').select('id, name, url, last_run').eq('user_id', userId).eq('is_active', true),
-      this.supabase.from('scraper_runs').select('scraper_id, status, product_count, error_message, created_at').eq('user_id', userId).gte('created_at', since),
+      this.supabase.from('scraper_runs').select('scraper_id, status, product_count, error_message, created_at, is_test_run').eq('user_id', userId).gte('created_at', since),
       this.supabase.from('integrations').select('id, name, last_sync_at').eq('user_id', userId).eq('is_active', true),
-      this.supabase.from('integration_runs').select('integration_id, status, error_message, created_at').eq('user_id', userId).gte('created_at', since),
+      this.supabase.from('integration_runs').select('integration_id, status, error_message, created_at, configuration').eq('user_id', userId).gte('created_at', since),
     ]);
     for (const result of [scrapersResult, scraperRunsResult, integrationsResult, integrationRunsResult]) {
       if (result.error) throw new Error(result.error.message);
     }
 
     const scrapers = scrapersResult.data || [];
-    const scraperRuns = scraperRunsResult.data || [];
+    const scraperRuns = (scraperRunsResult.data || []).filter(run => !run.is_test_run);
     const integrations = integrationsResult.data || [];
-    const integrationRuns = integrationRunsResult.data || [];
+    const integrationRuns = (integrationRunsResult.data || []).filter(run => !run.configuration?.is_test_run);
     const issues: Issue[] = [];
     const now = Date.now();
     const scraperRejectionSummaries = await Promise.all(scrapers.map(async (scraper: { id: string; name: string; url: string }) => {
@@ -227,7 +227,7 @@ export class OperationalReportService {
     return items.find(item => item.id === id)?.name || id;
   }
   private describeLastRun(value: string | null): string {
-    return value ? `Last successful run: ${new Date(value).toISOString()}` : 'No successful run recorded';
+    return value ? `Last run: ${new Date(value).toISOString()}` : 'No run recorded';
   }
   private escape(value: string): string {
     return value.replace(/[&<>"']/g, char => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[char]!);

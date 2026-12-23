@@ -1,7 +1,8 @@
 import { NextRequest, NextResponse } from "next/server";
 import { getServerSession } from "next-auth";
 import { authOptions } from "@/lib/auth/options";
-import { createClient } from '@supabase/supabase-js';
+import { createSupabaseAdminClient } from '@/lib/supabase/server';
+import { readObservations, verifiedAt } from './price-observations';
 import { ensureUUID } from '@/lib/utils/uuid';
 
 // Type definitions for the RPC function response data
@@ -22,6 +23,7 @@ interface SourcePriceItem {
 }
 
 interface RawProductData {
+  id: string;
   competitor_prices?: CompetitorPriceItem[];
   source_prices?: SourcePriceItem[];
   brand_name?: string | null; // Brand name from brands table join
@@ -29,64 +31,36 @@ interface RawProductData {
   [key: string]: unknown;
 }
 
-// GET handler to fetch all products for the current user
-export async function POST(request: NextRequest) { // Changed from GET to POST
-  const startTime = Date.now();
-
+export async function POST(request: NextRequest) {
   try {
-    // Get the current user from the session
-    console.log('🔐 [PRODUCTS API] Getting session...');
     const session = await getServerSession(authOptions);
-    console.log('🔐 [PRODUCTS API] Session obtained in:', Date.now() - startTime, 'ms');
-
-    // Check if the user is authenticated
-    if (!session?.user) {
-      console.log('❌ [PRODUCTS API] Unauthorized - no session user');
-      return NextResponse.json(
-        { error: "Unauthorized" },
-        { status: 401 }
-      );
+    if (!session?.user?.id) {
+      return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
     }
 
-    console.log('👤 [PRODUCTS API] User authenticated:', session.user.id);
-
-    // Create a Supabase client with the service role key to bypass RLS
-    const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL;
-    const supabaseServiceRoleKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
-
-    if (!supabaseUrl || !supabaseServiceRoleKey) {
-      return NextResponse.json(
-        { error: "Server configuration error" },
-        { status: 500 }
-      );
-    }
-
-    const supabase = createClient(supabaseUrl, supabaseServiceRoleKey);
-
-    // Convert the NextAuth user ID to a UUID
+    const supabase = createSupabaseAdminClient();
     const userId = ensureUUID(session.user.id);
-
-    // User creation is now handled by the get_products_filtered function
-
-    // --- Start: Product Fetching Logic using RPC ---
-
-    console.log('📝 [PRODUCTS API] Parsing request body...');
-    const body = await request.json(); // Read parameters from request body
-    console.log('📝 [PRODUCTS API] Request body parsed:', JSON.stringify(body, null, 2));
+    const body = await request.json();
+    const page = Number(body.page ?? 1);
+    const pageSize = Number(body.pageSize ?? 16);
+    if (!Number.isSafeInteger(page) || page <= 0 ||
+        !Number.isSafeInteger(pageSize) || pageSize <= 0 || pageSize > 1000) {
+      return NextResponse.json({ error: 'Invalid pagination' }, { status: 400 });
+    }
 
     // Prepare parameters for the RPC call, converting types as needed
     const rpcParams = {
       p_user_id: userId,
-      p_page: parseInt(body.page || "1", 10),
-      p_page_size: parseInt(body.pageSize || "16", 10),
+      p_page: page,
+      p_page_size: pageSize,
       p_sort_by: body.sortBy || "created_at",
       p_sort_order: body.sortOrder || "desc",
       p_brand: body.brand || null, // Pass brand ID from the brands table
       p_category: body.category || null, // Pass null if empty/undefined
       p_search: body.search || null, // Pass null if empty/undefined
-      // Convert isActive: Frontend sends 'true' or undefined (for active) or false (for inactive)
       // Function expects true (active), false (inactive), or null (don't filter)
-      p_is_active: body.isActive === 'true' ? true : (body.isActive === false ? false : null),
+      p_is_active: body.isActive === true || body.isActive === 'true' ? true :
+        body.isActive === false || body.isActive === 'false' ? false : null,
       p_competitor_ids: (() => {
         // Handle multiple competitor IDs - now using array parameter
         const competitorIds = body.sourceId || body.competitor;
@@ -179,47 +153,30 @@ export async function POST(request: NextRequest) { // Changed from GET to POST
       );
     }
 
-    if (typeof finalResult === 'undefined') {
-      return NextResponse.json(
-        { error: "Failed to fetch products" },
-        { status: 500 }
-      );
+    const count = Number(finalResult?.totalCount);
+    const rawData: RawProductData[] = finalResult?.data ?? [];
+    if (!Array.isArray(rawData) || !Number.isSafeInteger(count) || count < 0 ||
+        (finalResult?.data == null && (page - 1) * pageSize < count)) {
+      return NextResponse.json({ error: 'Invalid product data.' }, { status: 500 });
     }
 
+    const ids = rawData.filter(row => row.competitor_prices?.length).map(row => row.id);
+    const observations = await readObservations(supabase, userId, ids);
+    const transformedData = rawData.map((product) => {
+      const competitor_prices: Record<string, number> = {};
+      const competitor_verified_at: Record<string, string> = {};
+      const source_prices: Record<string, { price: number; source_type: 'competitor' | 'supplier' | 'integration'; source_name: string }> = {};
 
-
-    // The RPC function returns a JSON object like { "data": [], "totalCount": 0 }
-    // Extract data and count from the result
-    const rawData = finalResult?.data || [];
-    const count = finalResult?.totalCount || 0;
-
-    // Transform the data to match the expected Product interface format
-    const transformedData = rawData.map((product: RawProductData) => {
-      // Transform competitor_prices from array to object format
-      const competitor_prices: { [key: string]: number } = {};
       if (Array.isArray(product.competitor_prices)) {
-        product.competitor_prices.forEach((item: CompetitorPriceItem) => {
-          if (item.competitor_id && item.new_competitor_price !== null && item.new_competitor_price !== undefined) {
-            competitor_prices[item.competitor_id] = item.new_competitor_price;
-          }
-        });
-      }
-
-      // Transform source_prices from array to object format
-      const source_prices: { [key: string]: { price: number; source_type: 'competitor' | 'integration'; source_name: string; } } = {};
-      if (Array.isArray(product.competitor_prices)) {
-        product.competitor_prices.forEach((item: CompetitorPriceItem) => {
-          if (item.new_competitor_price !== null && item.new_competitor_price !== undefined) {
-            const sourceId = item.competitor_id;
-            if (sourceId) {
-              source_prices[sourceId] = {
-                price: item.new_competitor_price,
-                source_type: 'competitor',
-                source_name: item.competitor_name || 'Unknown'
-              };
-            }
-          }
-        });
+        for (const item of product.competitor_prices) {
+          const id = item.competitor_id;
+          const price = Number(item.new_competitor_price);
+          if (!id || item.integration_id || !Number.isFinite(price) || price <= 0) continue;
+          competitor_prices[id] = price;
+          source_prices[id] = { price, source_type: 'competitor', source_name: item.competitor_name || 'Unknown' };
+          const timestamp = verifiedAt(observations, product.id, id, price);
+          if (timestamp) competitor_verified_at[id] = timestamp;
+        }
       }
 
       // Also process source_prices array if it exists
@@ -227,7 +184,7 @@ export async function POST(request: NextRequest) { // Changed from GET to POST
         product.source_prices.forEach((item: SourcePriceItem) => {
           if (item.supplier_price !== null && item.supplier_price !== undefined) {
             const sourceId = item.supplier_id || item.integration_id;
-            const sourceType = item.supplier_id ? 'competitor' : 'integration'; // Suppliers are treated as competitors in the UI
+            const sourceType = item.supplier_id ? 'supplier' : 'integration';
             if (sourceId && item.supplier_name) {
               source_prices[sourceId] = {
                 price: item.supplier_price,
@@ -244,6 +201,7 @@ export async function POST(request: NextRequest) { // Changed from GET to POST
         // Map brand_name from database to brand for frontend compatibility
         brand: product.brand_name || product.brand || null,
         competitor_prices,
+        competitor_verified_at,
         source_prices
       };
     });
@@ -257,8 +215,7 @@ export async function POST(request: NextRequest) { // Changed from GET to POST
     console.error("Error in products API route:", error);
     return NextResponse.json(
       {
-        error: `Internal Server Error: ${error instanceof Error ? error.message : String(error)}`,
-        details: error instanceof Error ? { message: error.message, stack: error.stack } : String(error)
+        error: 'Failed to load products.'
       },
       { status: 500 }
     );

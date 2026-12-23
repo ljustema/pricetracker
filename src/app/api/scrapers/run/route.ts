@@ -1,21 +1,22 @@
+import { ensureUUID } from "@/lib/utils/uuid";
 import { NextRequest, NextResponse } from "next/server";
 import { ScraperService } from "@/lib/services/scraper-service";
 import { getServerSession } from "next-auth";
 import { authOptions } from "@/lib/auth/options";
-import { createSupabaseServerClient } from "@/lib/supabase/server";
+import { createSupabaseAdminClient } from "@/lib/supabase/server";
 
 export async function POST(_req: NextRequest) {
   try {
     // Check authentication
     const session = await getServerSession(authOptions);
-    if (!session?.user) {
+    if (!session?.user?.id) {
       return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
     }
 
-    const userId = session.user.id;
+    const userId = ensureUUID(session.user.id);
 
     // Get all active scrapers for the user
-    const supabase = await createSupabaseServerClient();
+    const supabase = createSupabaseAdminClient();
     const { data: scrapers, error } = await supabase
       .from('scrapers')
       .select('id')
@@ -34,7 +35,7 @@ export async function POST(_req: NextRequest) {
     const results = await Promise.all(
       scrapers.map(async (scraper) => {
         try {
-          const result = await ScraperService.runScraper(scraper.id);
+          const result = await ScraperService.runScraper(scraper.id, userId);
           return {
             id: scraper.id,
             success: true,
@@ -51,8 +52,8 @@ export async function POST(_req: NextRequest) {
     );
 
     return NextResponse.json({
-      success: true,
-      message: `Ran ${results.length} scrapers`,
+      success: results.every(result => result.success),
+      message: `Queued ${results.filter(result => result.success).length} of ${results.length} scrapers`,
       results,
     });
   } catch (error) {

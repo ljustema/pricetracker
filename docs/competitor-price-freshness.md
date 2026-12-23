@@ -93,3 +93,46 @@ It exercises native import, native price calculation and actual discount writes.
 - Production rollout includes an optimistic-concurrency/read-back-verified
   update of Bright123's database-backed script; Git deployment alone does not
   publish scraper source. Live verification is recorded in the workspace report.
+
+## Collection and import checks (2026-12-23)
+
+The external matching CSV retains its eleven columns and the 72-hour rule.
+Inactive competitors, invalid own prices and mismatched currencies are excluded.
+The product list shows historical data from the catalog view. It only labels a
+price as verified when the product, competitor and amount match an observation.
+A manual catalog CSV can contain history. Use the external matching endpoint
+for the automatic Ljustema import.
+
+Google Feed IDs and supplier references are strings. An earlier unpadded
+identifier may be restored during a normal import when the source integration,
+shop ID, brand and identifiers agree, without rewriting the catalog in bulk.
+A trailing asterisk distinguishes a single unit in SKU fallback. Unique EAN
+matches keep precedence. The worker rejects malformed XML, invalid prices and
+feeds below 95% of the previous successful full import before staging.
+Investigate a legitimate large assortment reduction before retrying.
+
+Test runs record diagnostics without saving prices or resetting the last
+scheduled run. A stop prevents further writes once the worker observes it.
+Completed batches remain in the database. TypeScript rows use worker receipt
+time. Python buffers the response, so the launch time is the conservative
+earliest possible observation time.
+
+Run the following checks after installing the application and worker dependencies.
+The SQL tests use isolated PostgreSQL 17 Docker containers with networking off.
+The Python tests require psycopg2 and python-dotenv.
+
+```sh
+npm test
+npm run test:sql
+npm test --prefix src/workers/ts-worker
+npm test --prefix src/workers/ts-util-worker
+python3 -m unittest discover -s src/workers/py-worker
+npm run lint
+npm run build
+```
+
+For rollout, wait for an idle interval and back up the affected database
+functions and stored scripts. Apply the three 20261223 migrations in order,
+deploy the web app and workers, then update the three scripts listed in
+`scrapers/README.md`. Verify coverage against a direct count of eligible
+distinct products and compare stored script text with the committed sources.

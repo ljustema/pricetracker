@@ -3,7 +3,7 @@
 import { Suspense } from 'react'; // Removed useMemo
 import ProductsHeader from "@/components/products/products-header";
 import ProductsContent from "./products-content"; // The child component that fetches products
-import type { ComplexFiltersState } from './products-client-wrapper';
+import type { ComplexFiltersState } from './product-filters';
 import type { Competitor } from "@/lib/services/competitor-service"; // Import Competitor type
 
 // Define props for this client component
@@ -14,7 +14,6 @@ interface ProductsPageContentProps {
   initialCompetitors: Competitor[]; // Use the imported Competitor type
   initialBrands: { id: string; name: string }[];
   initialSuppliers: { id: string; name: string }[];
-  cookieHeader: string | null; // Still needed for the API call in ProductsContent
 }
 
 // Define a simple loading component for Suspense fallback
@@ -33,7 +32,6 @@ export default function ProductsPageContent({
   initialCompetitors,
   initialBrands,
   initialSuppliers,
-  cookieHeader,
 }: ProductsPageContentProps) {
 
   // # Reason: No longer using useSearchParams hook here.
@@ -41,7 +39,7 @@ export default function ProductsPageContent({
 
   return (
     <div className="container mx-auto px-4 py-8">
-      <ProductsHeader />
+      <ProductsHeader filters={complexFilters} />
 
       {/*
         ProductsContent now receives the complex filter state and other necessary props.
@@ -54,7 +52,6 @@ export default function ProductsPageContent({
           initialCompetitors={initialCompetitors}
           initialBrands={initialBrands}
           initialSuppliers={initialSuppliers}
-          cookieHeader={cookieHeader}
           // # Reason: No longer passing currentUrlSearchParams or initialSearchParams down.
           // ProductsContent will get URL params via the hook if needed for rendering.
         />

@@ -25,242 +25,31 @@ interface ExecSyncError extends Error {
  * Service for executing scrapers
  */
 export class ScraperExecutionService {
-  // Progress cache logic removed
-
-  // getProgress method removed (was part of progress cache)
-
-  /**
-   * Initiates a scraper run by creating a job record in the database.
-   * The actual execution is handled by worker services polling the database.
-   * @param scraperId The ID of the scraper to run.
-   * @param runId Optional run ID for tracking progress (generated if not provided).
-   * @param isTestRun Optional flag to indicate if this is a limited test run (default: false).
-   * @returns The ID of the created run job.
-   */
-  static async runScraper(scraperId: string, runId?: string, isTestRun: boolean = false): Promise<{ runId: string }> {
-    // Generate a run ID if not provided
-    const actualRunId = runId || randomUUID();
-
-    // Progress cache initialization removed
-
-    // Import Supabase client dynamically
+  // Persist the job before responding. Queue time does not consume execution
+  // time: the workers set started_at when claiming it, and enforce their timeout.
+  static async runScraper(scraperId: string, userId: string, isTestRun = false): Promise<{ runId: string }> {
     const { createSupabaseAdminClient } = await import('@/lib/supabase/server');
-    const supabaseAdmin = createSupabaseAdminClient();
+    const db = createSupabaseAdminClient();
+    const { data: scraper, error } = await db.from('scrapers')
+      .select('scraper_type').eq('id', scraperId).eq('user_id', userId).maybeSingle();
+    if (error) throw new Error('Failed to load scraper');
+    if (!scraper) throw new Error('Scraper not found');
 
-    // Create a record in the database for this run
-    try {
-      // Get the scraper to get the user_id
-      console.log(`Run ${actualRunId}: Fetching scraper ${scraperId} details`);
-      const { data: scraper, error: scraperError } = await supabaseAdmin
-        .from('scrapers')
-        .select('user_id, scraper_type') // Fetch user_id and scraper_type needed for run record
-        .eq('id', scraperId)
-        .single();
+    // Reconnect to an already queued or running job after a lost response.
+    const { data: active, error: lookupError } = await db.from('scraper_runs').select('id')
+      .eq('user_id', userId).eq('scraper_id', scraperId).eq('is_test_run', isTestRun)
+      .in('status', ['pending', 'initializing', 'running'])
+      .order('created_at', { ascending: false }).limit(1).maybeSingle();
+    if (lookupError) throw new Error('Failed to check current run');
+    if (active) return { runId: active.id };
 
-      if (scraperError) {
-        console.error(`Run ${actualRunId}: Error fetching scraper: ${scraperError.message}`);
-        throw new Error(`Failed to fetch scraper: ${scraperError.message}`);
-      }
-
-      if (!scraper) {
-        console.error(`Run ${actualRunId}: Scraper not found: ${scraperId}`);
-        throw new Error('Scraper not found');
-      }
-
-      console.log(`Run ${actualRunId}: Found scraper ${scraperId} with user_id ${scraper.user_id} and type ${scraper.scraper_type || 'unknown'}`);
-
-      // Create a record in the scraper_runs table
-      console.log(`Run ${actualRunId}: Creating run record in database...`);
-      const { error: insertError } = await supabaseAdmin
-        .from('scraper_runs')
-        .insert({
-          id: actualRunId,
-          scraper_id: scraperId,
-          user_id: scraper.user_id, // Use fetched user_id
-          status: 'pending', // Set initial status to 'pending'
-          started_at: new Date().toISOString(),
-          is_test_run: isTestRun, // Use the parameter here
-          scraper_type: scraper.scraper_type // Set the scraper_type from the scraper record
-        });
-
-      if (insertError) {
-          console.error(`Run ${actualRunId}: Error inserting run record in database: ${insertError.message}`);
-          // Progress cache update removed
-          throw new Error(`Failed to create run record in database: ${insertError.message}`);
-      }
-      console.log(`Run ${actualRunId}: Created database record.`);
-
-      // For test runs, we don't want to block the API response for the full timeout period
-      // Instead, we'll wait a short period to let the worker pick up the job before returning
-      if (isTestRun) {
-        console.log(`Run ${actualRunId}: Test run - setting 1-minute timeout`);
-        // Set a 1-minute timeout for the test run
-        const timeoutAt = new Date();
-        timeoutAt.setMinutes(timeoutAt.getMinutes() + 1); // 1 minute from now
-
-        try {
-          // Check if the scraper_run_timeouts table exists
-          const { error: tableCheckError } = await supabaseAdmin
-            .from('scraper_run_timeouts')
-            .select('run_id')
-            .limit(1);
-
-          if (tableCheckError) {
-            console.warn(`Run ${actualRunId}: scraper_run_timeouts table may not exist: ${tableCheckError.message}`);
-            console.log(`Run ${actualRunId}: Skipping timeout setting, continuing with job execution`);
-          } else {
-            // Store the timeout in the database
-            const { error: timeoutError } = await supabaseAdmin
-              .from('scraper_run_timeouts')
-              .insert({
-                run_id: actualRunId,
-                timeout_at: timeoutAt.toISOString(),
-                processed: false
-              });
-
-            if (timeoutError) {
-              console.error(`Run ${actualRunId}: Error setting timeout: ${timeoutError.message}`);
-              console.log(`Run ${actualRunId}: Continuing despite timeout error`);
-            } else {
-              console.log(`Run ${actualRunId}: Timeout set successfully for ${timeoutAt.toISOString()}`);
-            }
-          }
-        } catch (error) {
-          console.error(`Run ${actualRunId}: Exception during timeout setting: ${error instanceof Error ? error.message : String(error)}`);
-          console.log(`Run ${actualRunId}: Continuing despite timeout error`);
-        }
-
-        // --- Race condition mitigation: Wait for worker to pick up the job ---
-        const MAX_WAIT_MS = 120000; // Increased to 120 seconds max (2 minutes)
-        const POLL_INTERVAL_MS = 10000; // Increased poll interval to 10 seconds
-        let waited = 0;
-        let runStatus = 'pending';
-        for (; waited < MAX_WAIT_MS; waited += POLL_INTERVAL_MS) {
-          // Poll the run status from the DB
-          const { data: run, error: runError } = await supabaseAdmin
-            .from('scraper_runs')
-            .select('status, error_message')
-            .eq('id', actualRunId)
-            .single();
-          if (runError) {
-            console.warn(`Run ${actualRunId}: Error polling run status: ${runError.message}`);
-            break;
-          }
-          if (run && run.status) {
-            // Check for claimed_by_worker_at timestamp to determine if worker has claimed the job
-            const { data: runDetails, error: runDetailsError } = await supabaseAdmin
-              .from('scraper_runs')
-              .select('claimed_by_worker_at')
-              .eq('id', actualRunId)
-              .single();
-
-            if (runDetailsError) {
-              console.warn(`Run ${actualRunId}: Error fetching claimed_by_worker_at: ${runDetailsError.message}`);
-            } else if (runDetails && runDetails.claimed_by_worker_at) {
-              // If the worker has claimed the job, consider it running regardless of status
-              console.log(`Run ${actualRunId}: Worker claimed job at ${runDetails.claimed_by_worker_at}, current status is '${run.status}' after waiting ${waited}ms.`);
-              runStatus = 'running'; // Override status to running since worker has claimed it
-              break;
-            } else if (run.status !== 'pending') {
-              // If status has changed but no claim timestamp, check if it's a premature failure
-              if (run.status === 'failed' && run.error_message === 'Script execution failed with non-zero exit code 1') {
-                // This is likely a premature failure, log it but don't break the loop
-                console.log(`Run ${actualRunId}: Status changed to 'failed' with error 'Script execution failed with non-zero exit code 1' after waiting ${waited}ms, but no worker claim timestamp found. Continuing to wait...`);
-                // Don't break the loop, continue waiting
-              } else {
-                // For other status changes, use the status as reported
-                runStatus = run.status;
-                console.log(`Run ${actualRunId}: Status changed to '${runStatus}' after waiting ${waited}ms, but no worker claim timestamp found.`);
-                break;
-              }
-            }
-          }
-          // Log the status read on this poll attempt
-          console.log(`Run ${actualRunId}: Polled status after ${waited + POLL_INTERVAL_MS}ms: ${run?.status ?? 'N/A'}`);
-          // Wait before polling again
-          await new Promise(resolve => setTimeout(resolve, POLL_INTERVAL_MS));
-        }
-        if (runStatus === 'pending') {
-          console.warn(`Run ${actualRunId}: Worker did not pick up job within ${MAX_WAIT_MS}ms. Updating error message and returning runId.`);
-
-          // Update the error message to indicate the worker didn't pick up the job
-          const { error: updateError } = await supabaseAdmin
-            .from('scraper_runs')
-            .update({
-              error_message: `Worker did not pick up the job. The ${scraper.scraper_type === 'typescript' ? 'TypeScript' : 'Python'} worker may not be running or may be busy with other tasks.`
-            })
-            .eq('id', actualRunId);
-
-          if (updateError) {
-            console.error(`Run ${actualRunId}: Error updating error message: ${updateError.message}`);
-          } else {
-            console.log(`Run ${actualRunId}: Updated error message to indicate worker didn't pick up job.`);
-          }
-        }
-      } else {
-        // For regular runs, set a 2-hour timeout
-        console.log(`Run ${actualRunId}: Regular run - setting 2-hour timeout`);
-        const timeoutAt = new Date();
-        timeoutAt.setHours(timeoutAt.getHours() + 2); // 2 hours from now
-
-        const { error: timeoutError } = await supabaseAdmin
-          .from('scraper_run_timeouts')
-          .insert({
-            run_id: actualRunId,
-            timeout_at: timeoutAt.toISOString(),
-            processed: false
-          });
-
-        if (timeoutError) {
-          console.error(`Run ${actualRunId}: Error setting timeout: ${timeoutError.message || timeoutError.toString() || 'Unknown error'}`);
-        } else {
-          console.log(`Run ${actualRunId}: Timeout set successfully for ${timeoutAt.toISOString()}`);
-        }
-
-        // For regular runs, add a wait to see if the worker picks up the job
-        // This helps prevent the "Network error" issue when the worker hasn't started yet
-        // Wait time should be longer than worker polling interval (30 seconds) to avoid false positives
-        const INITIAL_WAIT_MS = 35000; // 35 seconds (slightly longer than worker polling interval)
-        console.log(`Run ${actualRunId}: Waiting ${INITIAL_WAIT_MS}ms for worker to pick up the job...`);
-        await new Promise(resolve => setTimeout(resolve, INITIAL_WAIT_MS));
-
-        // Check if the job was picked up
-        const { data: runCheck, error: runCheckError } = await supabaseAdmin
-          .from('scraper_runs')
-          .select('status')
-          .eq('id', actualRunId)
-          .single();
-
-        if (runCheckError) {
-          console.warn(`Run ${actualRunId}: Error checking run status: ${runCheckError.message}`);
-        } else if (runCheck && runCheck.status === 'pending') {
-          // If still pending, update to 'initializing' to give the worker more time
-          console.log(`Run ${actualRunId}: Job still pending, updating status to 'initializing'...`);
-          const { error: updateError } = await supabaseAdmin
-            .from('scraper_runs')
-            .update({
-              status: 'initializing',
-              error_message: 'INFO: Worker is initializing the job. This may take up to 60 seconds.'
-            })
-            .eq('id', actualRunId);
-
-          if (updateError) {
-            console.error(`Run ${actualRunId}: Error updating status: ${updateError.message}`);
-          }
-        } else {
-          console.log(`Run ${actualRunId}: Job status is now '${runCheck?.status || 'unknown'}'`);
-        }
-      }
-
-      console.log(`Run ${actualRunId}: Returning run ID.`);
-      return { runId: actualRunId };
-
-    } catch (error) {
-      console.error(`Run ${actualRunId}: Error creating run record in database: ${error}`);
-       // Progress cache update removed
-       // Re-throw the error
-       throw error;
-    }
+    const runId = randomUUID();
+    const { error: insertError } = await db.from('scraper_runs').insert({
+      id: runId, scraper_id: scraperId, user_id: userId, scraper_type: scraper.scraper_type,
+      status: 'pending', started_at: new Date().toISOString(), is_test_run: isTestRun
+    });
+    if (insertError) throw new Error('Failed to queue scraper run');
+    return { runId };
   }
 
   /**

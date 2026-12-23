@@ -3,7 +3,7 @@ import { getServerSession } from "next-auth";
 import { authOptions } from "@/lib/auth/options";
 import crypto from 'crypto';
 import { createSupabaseAdminClient } from "@/lib/supabase/server";
-import { XMLParser } from 'fast-xml-parser';
+import { parseGoogleFeed } from '@/workers/ts-util-worker/src/google-feed';
 
 function normalizeIdentityValue(value: unknown): string {
   return String(value ?? '').trim().toLowerCase();
@@ -80,51 +80,17 @@ export async function POST(req: NextRequest) {
     // Read and parse the XML file
     const fileContent = await file.text();
 
-    // Parse XML with fast-xml-parser
-    const parser = new XMLParser({
-      ignoreAttributes: false,
-      attributeNamePrefix: '_',
-      parseAttributeValue: true,
-      processEntities: false,
-      htmlEntities: false,
-    });
-
-    let parsedXml;
+    const settings = await supabase.from('user_settings').select('primary_currency')
+      .eq('user_id', userId).maybeSingle();
+    if (settings.error) {
+      return NextResponse.json({ error: 'Cannot verify feed currency' }, { status: 500 });
+    }
+    let items;
     try {
-      parsedXml = parser.parse(fileContent);
+      items = parseGoogleFeed(fileContent, settings.data?.primary_currency);
     } catch (error) {
       return NextResponse.json(
         { error: `XML parsing error: ${error instanceof Error ? error.message : 'Invalid XML format'}` },
-        { status: 400 }
-      );
-    }
-
-    // Extract items from the XML structure
-    let items: Record<string, unknown>[] = [];
-    
-    // Handle different XML structures
-    if (parsedXml.rss?.channel?.item) {
-      items = Array.isArray(parsedXml.rss.channel.item) 
-        ? parsedXml.rss.channel.item 
-        : [parsedXml.rss.channel.item];
-    } else if (parsedXml.feed?.entry) {
-      items = Array.isArray(parsedXml.feed.entry) 
-        ? parsedXml.feed.entry 
-        : [parsedXml.feed.entry];
-    } else if (parsedXml.channel?.item) {
-      items = Array.isArray(parsedXml.channel.item) 
-        ? parsedXml.channel.item 
-        : [parsedXml.channel.item];
-    } else {
-      return NextResponse.json(
-        { error: "No product items found in XML feed. Expected RSS/channel/item or feed/entry structure." },
-        { status: 400 }
-      );
-    }
-
-    if (items.length === 0) {
-      return NextResponse.json(
-        { error: "No product items found in XML feed" },
         { status: 400 }
       );
     }
@@ -163,20 +129,8 @@ export async function POST(req: NextRequest) {
     let duplicatesSkipped = 0;
     const seenProductKeys = new Set<string>();
 
-    for (const item of items) {
-      // Extract product data from XML item
-      const extractedData = extractProductDataFromXmlItem(item);
-      
-      // Skip items without required data
-      if (!extractedData.name || extractedData.name.trim() === '') {
-        continue;
-      }
-
-      const identityKey = getImportIdentityKey({
-        ean: extractedData.ean,
-        sku: extractedData.sku,
-        brand: extractedData.brand,
-      });
+    for (const product of items) {
+      const identityKey = getImportIdentityKey(product);
       if (identityKey && seenProductKeys.has(identityKey)) {
         duplicatesSkipped++;
         continue;
@@ -192,16 +146,7 @@ export async function POST(req: NextRequest) {
           integration_run_id: integrationRun.id,
           integration_id: integrationId,
           user_id: userId,
-          name: extractedData.name.trim(),
-          sku: extractedData.sku || null,
-          ean: extractedData.ean || null,
-          brand: extractedData.brand || null,
-          our_retail_price: extractedData.our_retail_price,
-          our_wholesale_price: extractedData.our_wholesale_price,
-          image_url: extractedData.image_url || null,
-          our_url: extractedData.url || null, // Updated field name to match database schema
-          currency_code: extractedData.currency_code || null, // Let database set user's primary currency
-          raw_data: item, // Store the entire XML item for reference
+          ...product,
           status: 'conflict_check', // Use special status to prevent automatic processing
           created_at: now
         });
@@ -258,73 +203,4 @@ export async function POST(req: NextRequest) {
       { status: 500 }
     );
   }
-}
-
-/**
- * Extract product data from XML item based on Google Feed format
- */
-function extractProductDataFromXmlItem(item: Record<string, unknown>) {
-  // Helper function to get value from XML item, handling both direct values and CDATA
-  const getValue = (obj: Record<string, unknown> | null, key: string): string | null => {
-    if (!obj || typeof obj !== 'object') return null;
-
-    const value = obj[key];
-    if (value === undefined || value === null) return null;
-
-    // Handle CDATA sections and direct values
-    if (typeof value === 'string') {
-      return value.trim();
-    }
-
-    // Handle objects with text content
-    if (typeof value === 'object' && value && '#text' in value) {
-      const textValue = (value as Record<string, unknown>)['#text'];
-      return textValue ? textValue.toString().trim() : null;
-    }
-
-    return value.toString().trim();
-  };
-
-  // Helper function to parse price from string (e.g., "350 SEK" -> 350)
-  const parsePrice = (priceStr: string | null): number | null => {
-    if (!priceStr) return null;
-    
-    // Extract numeric value from price string
-    const match = priceStr.match(/[\d,]+\.?\d*/);
-    if (match) {
-      const numericValue = match[0].replace(/,/g, '');
-      const parsed = parseFloat(numericValue);
-      return isNaN(parsed) ? null : parsed;
-    }
-    
-    return null;
-  };
-
-  // Extract data according to the mapping specified in the user request
-  const title = getValue(item, 'title');
-  const link = getValue(item, 'link');
-  const imageLink = getValue(item, 'g:image_link');
-  const price = getValue(item, 'g:price');
-  const salePrice = getValue(item, 'g:sale_price'); // Use sale price if available
-  const costOfGoodsSold = getValue(item, 'g:cost_of_goods_sold');
-  const gtin = getValue(item, 'g:gtin');
-  const brand = getValue(item, 'g:brand');
-  const mpn = getValue(item, 'g:mpn');
-
-  // Determine which price to use (sale price takes priority)
-  const finalPrice = salePrice || price;
-  const retailPrice = parsePrice(finalPrice);
-  const wholesalePrice = parsePrice(costOfGoodsSold);
-
-  return {
-    name: title,
-    url: link,
-    image_url: imageLink,
-    our_retail_price: retailPrice,
-    our_wholesale_price: wholesalePrice,
-    ean: gtin,
-    brand: brand,
-    sku: mpn,
-    currency_code: 'SEK' // Default to SEK, could be extracted from price string if needed
-  };
 }

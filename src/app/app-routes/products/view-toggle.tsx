@@ -1,61 +1,17 @@
 "use client";
 
-import { useState, useEffect, useMemo } from "react";
-import { useRouter, useSearchParams } from "next/navigation";
+import { useSearchParams } from "next/navigation";
 
-interface ViewToggleProps {
-  defaultView?: "table" | "cards";
-}
+export default function ViewToggle() {
+  const view = useSearchParams().get('view') === 'table' ? 'table' : 'cards';
 
-export default function ViewToggle({ defaultView = "cards" }: ViewToggleProps) {
-  const router = useRouter();
-  const searchParams = useSearchParams();
-
-  // Safely get the initial view from searchParams
-  const initialView = useMemo(() => {
-    try {
-      return (searchParams.get("view") as "table" | "cards") || defaultView;
-    } catch (error) {
-      console.error('Error accessing searchParams for initial view:', error);
-      return defaultView;
-    }
-  }, [searchParams, defaultView]);
-
-  const [view, setView] = useState<"table" | "cards">(initialView);
-
-  // Update URL when view changes, but only if it's different from the current URL parameter
-  useEffect(() => {
-    // # Reason: Only update if the view state doesn't match what's in the URL.
-    let currentViewParam: "table" | "cards";
-    try {
-      currentViewParam = searchParams.get("view") as "table" | "cards" || defaultView;
-    } catch (error) {
-      console.error('Error accessing searchParams:', error);
-      currentViewParam = defaultView;
-    }
-
-    if (view !== currentViewParam) {
-      // # Reason: Construct a new URLSearchParams object based on the current searchParams from the hook.
-      // Avoids synchronously accessing .entries() directly in the effect.
-      const params = new URLSearchParams(searchParams.toString());
-
-      // # Reason: Set or delete the 'view' parameter based on the new view state.
-      if (view !== defaultView) {
-        params.set("view", view);
-      } else {
-        params.delete("view");
-      }
-
-      // # Reason: Construct the new URL and push it using the router.
-      const queryString = params.toString();
-      const url = queryString ? `?${queryString}` : "";
-
-      // Use scroll: false to prevent page jumping
-      router.push(`/app-routes/products${url}`, { scroll: false });
-    }
-    // # Reason: Dependencies for this effect are the local 'view' state, the defaultView prop,
-    // the searchParams object from the hook (stable across renders within Suspense), and the router instance.
-  }, [view, defaultView, searchParams, router]);
+  function setView(nextView: 'table' | 'cards') {
+    if (nextView === view) return;
+    const url = new URL(window.location.href);
+    if (nextView === 'table') url.searchParams.set('view', nextView);
+    else url.searchParams.delete('view');
+    window.history.pushState(null, '', url);
+  }
 
   return (
     <div className="flex items-center space-x-2">

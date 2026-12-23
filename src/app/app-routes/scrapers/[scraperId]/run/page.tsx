@@ -1,6 +1,6 @@
 "use client";
 
-import { useParams, useRouter } from "next/navigation";
+import { useParams } from "next/navigation";
 import { useState, useEffect, useCallback } from "react";
 import { ScraperConfig } from "@/lib/services/scraper-service";
 import { ScraperClientService } from "@/lib/services/scraper-client-service";
@@ -10,51 +10,23 @@ import ScraperRunProgress from "@/components/scrapers/scraper-run-progress";
 
 export default function RunScraperPage() {
   const params = useParams();
-  const _router = useRouter(); // Kept for potential future navigation needs
   const { data: session } = useSession();
   const [isLoading, setIsLoading] = useState(true);
   const [isRunning, setIsRunning] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [scraper, setScraper] = useState<ScraperConfig | null>(null);
   const [runId, setRunId] = useState<string | null>(null);
-  const [results, setResults] = useState<{
-    success: boolean;
-    message: string;
-    productCount: number;
-  } | null>(null);
-
-  // Check for runId in URL parameters when the component mounts
-  useEffect(() => {
-    if (typeof window !== 'undefined') {
-      const searchParams = new URLSearchParams(window.location.search);
-      const runIdFromUrl = searchParams.get('runId');
-
-      if (runIdFromUrl && !runId) {
-        console.log('Recovered runId from URL:', runIdFromUrl);
-        setRunId(runIdFromUrl);
-        setIsRunning(true);
-      }
-    }
-  }, [runId]);
-
+  const [runStatus, setRunStatus] = useState<string | null>(null);
   const scraperId = params.scraperId as string;
+  const handleRunComplete = useCallback(() => setIsRunning(false), []);
 
-  // Handle completion of the run
-  // Update callback to accept errorMessage
-  const handleRunComplete = useCallback((success: boolean, productCount: number, errorMessage: string | null) => {
-    setIsRunning(false);
-
-    if (success) {
-      setResults({
-        success: true,
-        message: `Scraper run completed successfully`,
-        productCount
-      });
-    } else {
-      // Use the specific error message from the backend
-      setError(`Scraper run failed: ${errorMessage || 'Unknown error'}`);
+  useEffect(() => {
+    const saved = new URLSearchParams(window.location.search).get('runId');
+    if (saved) {
+      setRunId(saved);
+      setIsRunning(true);
     }
-  }, []);
+  }, [scraperId]);
 
   // Fetch the scraper data
   useEffect(() => {
@@ -85,6 +57,10 @@ export default function RunScraperPage() {
     setIsRunning(true);
     setError(null);
     setRunId(null);
+    setRunStatus(null);
+    const currentUrl = new URL(window.location.href);
+    currentUrl.searchParams.delete('runId');
+    window.history.replaceState(null, '', currentUrl);
 
     try {
       // Add a timeout to the fetch request
@@ -104,12 +80,6 @@ export default function RunScraperPage() {
           window.history.replaceState({}, '', url.toString());
         }
 
-        // Show a message that the scraper is running even if we can't connect to status API
-        setResults({
-          success: true,
-          message: `Scraper run initiated. It will continue running in the background even if this page shows connection issues.`,
-          productCount: 0
-        });
       } catch (fetchErr) {
         clearTimeout(timeoutId);
         throw fetchErr;
@@ -171,7 +141,7 @@ export default function RunScraperPage() {
     );
   }
 
-  if (error || !scraper) {
+  if (!scraper) {
     return (
       <div className="container mx-auto px-4 py-8">
         <div className="rounded-lg bg-red-50 p-4 text-red-800">
@@ -181,6 +151,7 @@ export default function RunScraperPage() {
     );
   }
 
+  const status = runStatus || (runId ? 'pending' : scraper.status || 'idle');
   return (
     <div className="container mx-auto px-4 py-8">
       <div className="mb-8">
@@ -219,20 +190,12 @@ export default function RunScraperPage() {
           </p>
           <p className="text-gray-600">
             <span className="font-medium">Status:</span>{" "}
-            <span
-              className={`inline-flex rounded-full px-2 text-xs font-semibold leading-5 ${
-                runId
-                  ? "bg-blue-100 text-blue-800" // Always show running when we have an active runId
-                  : scraper.status === "success"
-                    ? "bg-green-100 text-green-800"
-                    : scraper.status === "running"
-                      ? "bg-blue-100 text-blue-800"
-                      : scraper.status === "failed"
-                        ? "bg-red-100 text-red-800"
-                        : "bg-gray-100 text-gray-800"
-              }`}
-            >
-              {runId ? "running" : (scraper.status || "idle")}
+            <span className={`inline-flex rounded-full px-2 text-xs font-semibold leading-5 ${
+              ['completed', 'success'].includes(status) ? 'bg-green-100 text-green-800'
+                : ['running', 'pending'].includes(status) ? 'bg-blue-100 text-blue-800'
+                : status === 'failed' ? 'bg-red-100 text-red-800' : 'bg-gray-100 text-gray-800'
+            }`}>
+              {status}
             </span>
           </p>
           {scraper.last_run && (
@@ -244,7 +207,7 @@ export default function RunScraperPage() {
         </div>
 
         <div className="mt-6 flex space-x-4">
-          {!runId && (
+          {(!runId || !isRunning) && (
             <button
               onClick={runScraper}
               disabled={isRunning}
@@ -276,27 +239,13 @@ export default function RunScraperPage() {
             <ScraperRunProgress
               scraperId={scraperId}
               runId={runId}
+              key={runId}
+              onStatus={setRunStatus}
               onComplete={handleRunComplete}
             />
           </div>
         )}
       </div>
-
-      {/* Only show results when the scraper is complete */}
-      {results && !runId && (
-        <div className="rounded-lg bg-white p-6 shadow-sm">
-          <h2 className="mb-4 text-xl font-semibold">Scraper Results</h2>
-
-          <div className="mb-4 rounded-lg bg-green-50 p-4 text-green-800">
-            <p className="font-medium">{results.message}</p>
-            <p>Found {results.productCount} products</p>
-          </div>
-
-          <p className="mt-4 text-sm text-gray-500">
-            Note: The scraper is running in the background. Even if you see connection issues or close this page, the scraper will continue running. You can check the database or logs for results.
-          </p>
-        </div>
-      )}
     </div>
   );
 }

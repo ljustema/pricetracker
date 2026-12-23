@@ -7,6 +7,7 @@ import crypto from 'crypto';
 import { PriceChange as ServicePriceChange, StockChange } from "@/lib/services/product-service";
 import { SupplierPriceChange } from "@/lib/services/supplier-service";
 import ClientProductPage from "./client-page";
+import { readObservations, verifiedAt } from '@/app/api/products/price-observations';
 
 // Removed unused type definitions
 
@@ -159,6 +160,7 @@ export default async function ProductPage({ params }: ProductPageProps) {
   const { getSupplierPriceChanges } = await import('@/lib/services/supplier-service');
 
   // Fetch latest retail prices for this product from all sources (competitors and integrations)
+  const observations = readObservations(supabase, userId, [productId]);
   let retailPrices: PriceChange[] = [];
   try {
     retailPrices = await getLatestPrices(userId, productId);
@@ -200,9 +202,15 @@ export default async function ProductPage({ params }: ProductPageProps) {
     // Continue with empty stock history
   }
 
+  const verified = await observations;
   return <ClientProductPage
     product={product}
-    retailPrices={retailPrices}
+    retailPrices={retailPrices.map(price => ({
+      ...price,
+      verified_at: price.competitor_id ? verifiedAt(
+        verified, productId, price.competitor_id, Number(price.new_competitor_price),
+      ) : undefined,
+    }))}
     retailPriceHistory={retailPriceHistory}
     supplierPrices={supplierPrices}
     stockData={stockData}

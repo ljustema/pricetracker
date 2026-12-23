@@ -1,3 +1,4 @@
+import { ensureUUID } from "@/lib/utils/uuid";
 import { NextRequest, NextResponse } from "next/server";
 import { getServerSession } from "next-auth";
 import { authOptions } from "@/lib/auth/options";
@@ -19,12 +20,12 @@ export async function POST(_req: NextRequest, context: Params) {
     // Check authentication
     logger.debug(routeContext, 'Verifying authentication');
     const session = await getServerSession(authOptions);
-    if (!session?.user) {
+    if (!session?.user?.id) {
       logger.warn(routeContext, 'Unauthorized access attempt');
       return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
     }
     
-    const userId = session.user.id;
+    const userId = ensureUUID(session.user.id);
     logger.debug(routeContext, `User authenticated: ${userId}`);
 
     // In Next.js App Router, we need to await the params
@@ -40,7 +41,7 @@ export async function POST(_req: NextRequest, context: Params) {
     
     // Use the runScraper method with isTestRun=false flag
     logger.info(routeContext, `Initiating full run for scraper ${scraperId}`);
-    const { runId } = await ScraperExecutionService.runScraper(scraperId, undefined, false);
+    const { runId } = await ScraperExecutionService.runScraper(scraperId, userId, false);
     
     // Log the runId for debugging
     logger.info(routeContext, `Started full run for scraper ${scraperId} with runId ${runId}`);

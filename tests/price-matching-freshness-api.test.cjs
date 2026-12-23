@@ -32,7 +32,7 @@ function request(query = '', authenticated = true) {
   return new Request(`https://example.test/api/external/price-matching-csv${query}`, { headers: authenticated ? { authorization: 'Bearer test-key' } : {} });
 }
 const product = {
-  product_name: 'Fixture', product_sku: 'ABC', product_ean: '123', product_brand: 'Brand',
+  product_id: 'p1', product_name: 'Fixture', product_sku: 'ABC', product_ean: '123', product_brand: 'Brand',
   our_price: 200, lowest_competitor_price: 150, competitor_count: 1,
   most_competitive_competitor_name: 'Competitor', competitor_price_verified_at: '2026-11-12T10:00:00+00:00',
 };
@@ -66,7 +66,7 @@ test('a missing migration fails closed without legacy fallback', async () => {
   assert.equal(route.calls.filter(call => call.name === 'get_fresh_price_matching_export').length, 1);
 });
 test('pagination preserves freshness RPC and mode for every batch', async () => {
-  const route = loadRoute(Array.from({ length: 1001 }, (_, index) => ({ ...product, product_sku: String(index) })));
+  const route = loadRoute(Array.from({ length: 1001 }, (_, index) => ({ ...product, product_id: String(index), product_sku: String(index) })));
   const response = await route.get(request('?mode=coverage'));
   assert.equal(response.headers.get('x-total-rows'), '1001');
   const calls = route.calls.filter(call => call.name === 'get_fresh_price_matching_export');
@@ -77,4 +77,18 @@ test('unauthenticated requests remain unauthorized', async () => {
   const route = loadRoute([product]);
   assert.equal((await route.get(request('', false))).status, 401);
   assert.equal(route.calls.length, 0);
+});
+test('coverage preserves zero differences and quotes all text columns', async () => {
+  const route = loadRoute([{ ...product, product_sku: '01"AB,4', product_ean: '000"44',
+    lowest_competitor_price: 200, price_difference: 0, price_difference_percentage: 0 }]);
+  const response = await route.get(request('?mode=coverage'));
+  assert.equal(response.headers.get('cache-control'), 'private, no-store');
+  assert.match(await response.text(), /"01""AB,4","Brand","000""44",200,200,0,0,1,/);
+});
+test('a concurrent reorder producing duplicate product IDs fails without sending partial CSV', async () => {
+  const rows = Array.from({length: 1000}, (_, i) => ({...product, product_id: 'p' + i}));
+  const route = loadRoute([...rows, product]);
+  const response = await route.get(request('?mode=coverage'));
+  assert.equal(response.status, 503);
+  assert.equal((await response.json()).retryable, true);
 });

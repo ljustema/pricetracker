@@ -10,6 +10,7 @@ import { PriceChange, StockChange } from "@/lib/services/product-service";
 import { SupplierPriceChange } from "@/lib/services/supplier-service";
 import PriceHistoryChart from "@/components/products/PriceHistoryChart";
 import ProductCustomFields from "@/components/products/ProductCustomFields";
+import { CompetitorPrice, priceAge } from '@/components/products/competitor-price';
 import { StockBadgeDetailed } from "@/components/ui/stock-badge";
 
 interface Product {
@@ -29,7 +30,7 @@ interface Product {
 
 interface ClientProductPageProps {
   product: Product;
-  retailPrices: PriceChange[];
+  retailPrices: (PriceChange & { verified_at?: string })[];
   retailPriceHistory: PriceChange[];
   supplierPrices: SupplierPriceChange[];
   stockData: StockChange[];
@@ -241,30 +242,31 @@ export default function ClientProductPage({ product, retailPrices, retailPriceHi
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-gray-200 bg-white">
-                    {retailPrices.map((priceChange: PriceChange) => {
+                    {retailPrices.map(priceChange => {
                       // Use source information if available, fall back to competitors
                       const sourceName = priceChange.source_name || priceChange.competitors?.name || "Unknown";
                       const sourceWebsite = priceChange.source?.website || priceChange.competitors?.website;
-                      const sourceType = priceChange.source_type || "competitor";
+                      const sourceType = priceChange.source_type || (priceChange.integration_id ? 'integration' : 'competitor');
                       // Use the URL field from the database function (it already handles the logic)
                       const productUrl = (priceChange as unknown as Record<string, unknown>).url as string;
 
                       // Use the appropriate price field based on source type
-                      const rawPrice = priceChange.source_type === 'integration'
+                      const rawPrice = sourceType === 'integration'
                         ? priceChange.new_our_retail_price
                         : priceChange.new_competitor_price;
 
                       // Convert to number if it's a string
                       const currentPrice = typeof rawPrice === 'string' ? parseFloat(rawPrice) : rawPrice;
 
-                      const priceDiff = product.our_retail_price && currentPrice
+                      const verified = sourceType === 'integration' || priceAge(priceChange.verified_at) === 'fresh';
+                      const priceDiff = verified && product.our_retail_price && currentPrice && currentPrice > 0
                         ? ((currentPrice - product.our_retail_price) / product.our_retail_price) * 100
-                        : 0;
+                        : null;
 
                       // Find matching stock data for this competitor/integration
-                      const sourceId = priceChange.competitor_id || priceChange.integration_id;
-                      const matchingStock = stockData.find(stock =>
-                        stock.source_id === sourceId
+                      const sourceId = priceChange.competitor_id || priceChange.integration_id || priceChange.source_id;
+                      const matchingStock = sourceId && stockData.find(stock =>
+                        (stock.competitor_id || stock.integration_id || stock.source_id) === sourceId
                       );
 
                       return (
@@ -299,7 +301,14 @@ export default function ClientProductPage({ product, retailPrices, retailPriceHi
                           </td>
                           <td className="whitespace-nowrap px-3 py-4 text-sm">
                             <div className="font-medium text-gray-900">
-                              {formatPrice(currentPrice)}
+                              {sourceType === 'competitor' && currentPrice && currentPrice > 0 ? (
+                                <CompetitorPrice
+                                  price={currentPrice}
+                                  ourPrice={product.our_retail_price}
+                                  verifiedAt={priceChange.verified_at}
+                                  formatPrice={formatPrice}
+                                />
+                              ) : formatPrice(currentPrice)}
                             </div>
                           </td>
                           <td className="whitespace-nowrap px-3 py-4 text-sm">
@@ -314,12 +323,12 @@ export default function ClientProductPage({ product, retailPrices, retailPriceHi
                             )}
                           </td>
                           <td className="whitespace-nowrap px-3 py-4 text-sm">
-                            {product.our_retail_price ? (
+                            {priceDiff !== null ? (
                               <span
                                 className={`inline-flex items-center rounded-full px-2.5 py-0.5 text-xs font-medium ${
-                                  priceDiff > 0
+                                  priceDiff < 0
                                     ? "bg-red-100 text-red-800"
-                                    : priceDiff < 0
+                                    : priceDiff > 0
                                     ? "bg-green-100 text-green-800"
                                     : "bg-gray-100 text-gray-800"
                                 }`}
@@ -334,9 +343,15 @@ export default function ClientProductPage({ product, retailPrices, retailPriceHi
                           <td className="whitespace-nowrap px-3 py-4 text-sm text-gray-500">
                             <div className="space-y-1">
                               <div>
-                                <span className="text-xs text-gray-400">Price:</span>{' '}
+                                <span className="text-xs text-gray-400">Price changed:</span>{' '}
                                 {new Date(priceChange.changed_at).toLocaleDateString()}
                               </div>
+                              {priceChange.verified_at && (
+                                <div>
+                                  <span className="text-xs text-gray-400">Verified:</span>{' '}
+                                  {new Date(priceChange.verified_at).toLocaleString()}
+                                </div>
+                              )}
                               {matchingStock && (
                                 <div>
                                   <span className="text-xs text-gray-400">Stock:</span>{' '}

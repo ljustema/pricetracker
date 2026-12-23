@@ -138,27 +138,42 @@ test('checkpoint writes reject stale versions, validate payloads and retain opaq
 // Run the actual compiled worker once with in-memory Supabase, process,
 // compiler and filesystem doubles. No external processes or network access.
 async function runWorker({ stdout = [product], stderr = '', code = 0, preview = false, eventError = null,
-  urlOverride = scraper.url, plan = 'ljusbutik_v1', pacing = null } = {}) {
+  urlOverride = scraper.url, plan = 'ljusbutik_v1', pacing = null, validation = false,
+  insertError = () => null, pollWhileRunning = false, afterOutput = () => {}, clock = Date, jobFields = {},
+  stop = null } = {}) {
   const file = require.resolve('../dist/index');
   const local = createRequire(file);
   const prices = [], visits = [];
-  let context;
+  let context, poll, claims = 0, spawned = false;
   const { promise, resolve, reject } = Promise.withResolvers();
   const db = {
     async rpc(fn) {
-      if (fn === 'claim_next_scraper_job') return { data: [{ ...job, is_test_run: preview }] };
+      if (fn === 'claim_next_scraper_job') {
+        if (++claims > 1) return { data: [] };
+        return { data: [{ ...job, is_test_run: preview, is_validation_run: validation, ...jobFields }] };
+      }
+      if (fn === 'record_competitor_url_checks') {
+        if (eventError) return { error: { message: eventError } };
+        visits.push('lampan');
+        return {};
+      }
       if (fn === 'get_competitor_catalog_context') return { data: catalog };
       throw new Error('Unexpected RPC: ' + fn);
     },
     from(table) {
       if (table === 'ljusbutik_collection_state') return pacing.from(table);
+      let selection;
       return {
-        select() { return this; }, limit() { return {}; }, eq() { return this; },
-        async single() { return { data: table === 'scrapers'
+        select(fields) { selection = fields; return this; }, limit() { return {}; }, eq() { return this; },
+        async single() {
+          if (table === 'scraper_runs' && selection === 'status') {
+            return { data: { status: stop === 'before' || (stop === 'during' && spawned) ? 'stopped' : 'running' } };
+          }
+          return { data: table === 'scrapers'
           ? { ...scraper, url: urlOverride, script_metadata: { catalog_plan: plan, adaptive_pacing: !!pacing } }
           : { progress_messages: [] } }; },
         update(values) {
-          if (values.completed_at) resolve({ ...values, context, prices, visits });
+          if (values.completed_at) resolve({ ...values, context, prices, visits, claims });
           return this;
         },
         async upsert(rows) {
@@ -169,6 +184,8 @@ async function runWorker({ stdout = [product], stderr = '', code = 0, preview = 
         },
         async insert(rows) {
           assert.equal(table, 'temp_competitors_scraped_data');
+          const error = insertError(rows);
+          if (error) return { error: { message: error } };
           prices.push(...rows);
           return {};
         },
@@ -178,7 +195,9 @@ async function runWorker({ stdout = [product], stderr = '', code = 0, preview = 
   const mocks = {
     'dotenv/config': {}, '@supabase/supabase-js': { createClient: () => db },
     './debug-logger': { debugLog() {}, logToDatabase() {} },
-    './typescript-compiler': { compileTypeScriptScraper: async () => ({ success: true, outputPath: '/fixture/script.js', tempDir: '/fixture' }), cleanupCompilation() {} },
+    './typescript-compiler': { compileTypeScriptScraper: async () => ({ success: true, outputPath: '/fixture/script.js', tempDir: '/fixture' }), cleanupCompilation() {
+      if (stop) setImmediate(() => resolve({ status: 'stopped', spawned, prices, visits }));
+    } },
     fs: { existsSync: () => true, statSync: () => ({ size: 10 }) },
     'fs/promises': {
       async appendFile() {}, async unlink() {}, async readFile() { return ''; },
@@ -189,11 +208,18 @@ async function runWorker({ stdout = [product], stderr = '', code = 0, preview = 
     child_process: {
       execSync: () => '',
       spawn() {
+        spawned = true;
         const child = Object.assign(new EventEmitter(), { stdout: new EventEmitter(), stderr: new EventEmitter() });
-        setImmediate(() => {
+        setImmediate(async () => {
+          if (pollWhileRunning) {
+            poll();
+            poll();
+            await new Promise(resolve => setImmediate(resolve));
+          }
           const bytes = Buffer.from(stdout.map(row => typeof row === 'string' ? row : JSON.stringify(row)).join('\n'));
           child.stdout.emit('data', bytes.subarray(0, 17));
           child.stdout.emit('data', bytes.subarray(17)); // no final newline
+          afterOutput();
           child.stderr.emit('data', Buffer.from(stderr));
           child.emit('close', code);
         });
@@ -202,11 +228,12 @@ async function runWorker({ stdout = [product], stderr = '', code = 0, preview = 
     },
   };
   vm.runInNewContext(fs.readFileSync(file, 'utf8'), {
-    exports: {}, __dirname, Buffer, require: name => mocks[name] || local(name),
+    exports: {}, __dirname, Buffer, Date: clock, require: name => mocks[name] || local(name),
     process: { cwd: () => '/fixture', env: { NEXT_PUBLIC_SUPABASE_URL: 'mock', SUPABASE_SERVICE_ROLE_KEY: 'mock' },
       on() {}, exit: n => reject(new Error('Worker exited ' + n)) },
     console: { log() {}, error() {}, warn() {} },
-    setTimeout(fn, ms) { if (ms < 10000) queueMicrotask(fn); }, clearTimeout() {}, setInterval() {}, clearInterval() {},
+    setTimeout(fn, ms) { if (ms < 10000) queueMicrotask(fn); }, clearTimeout() {},
+    setInterval(fn, ms) { if (ms === 30000 && !poll) poll = fn; }, clearInterval() {},
   });
   return promise;
 }
@@ -303,4 +330,92 @@ test('legacy ANSI crawler coverage only applies to the Ljusbutik host', async ()
   assert.equal(lampan.status, 'completed');
   assert.deepEqual(lampan.context.lampanCatalog, catalog);
   assert.ok(!('ljusbutikCatalog' in lampan.context));
+});
+
+test('two more polls cannot claim another job while the first script is running', async () => {
+  const run = await runWorker({ pollWhileRunning: true });
+  assert.equal(run.claims, 1);
+  assert.equal(run.status, 'completed');
+});
+
+test('every scraper uses trusted IDs and the time of receipt, including a final row without a newline', async () => {
+  let now = 1780000000000;
+  const received = new Date(now).toISOString();
+  class Clock extends Date {
+    constructor(...args) { super(...(args.length ? args : [now])); }
+    static now() { return now; }
+  }
+  const run = await runWorker({ plan: 'lampan_v1', clock: Clock,
+    stdout: [{ ...product, stock_data: { quantity: 0 }, scraped_at: '2099-01-01T00:00:00Z' }],
+    afterOutput() { now += 3600000; },
+  });
+  assert.equal(run.product_count, 1);
+  assert.equal(run.prices[0].scraped_at, received);
+  assert.equal(run.prices[0].competitor_id, job.fetched_competitor_id);
+  assert.equal(run.prices[0].stock_quantity, 0);
+});
+
+test('a job cannot save under a mismatched account or competitor', async () => {
+  for (const jobFields of [{ user_id: 'changed' }, { fetched_competitor_id: 'changed' }]) {
+    const run = await runWorker({ plan: 'lampan_v1', jobFields });
+    assert.equal(run.status, 'failed');
+    assert.equal(run.prices.length, 0);
+    assert.equal(run.context, undefined);
+  }
+});
+
+test('a dropped batch fails the run and only successful inserts count, even after a zero exit', async () => {
+  for (const failedSize of [100, 1]) {
+    const run = await runWorker({ plan: 'lampan_v1', stdout: Array(101).fill(product),
+      insertError: rows => rows.length === failedSize ? 'fixture insert error' : null,
+    });
+    assert.equal(run.status, 'failed');
+    assert.match(run.error_message, /fixture insert error/);
+    assert.equal(run.product_count, 101 - failedSize);
+    assert.equal(run.prices.length, run.product_count);
+  }
+});
+
+test('Lampan URL write failures cannot be hidden by valid prices', async () => {
+  const event = { type: 'lampan_url_checks', urls: ['https://lampan.se/p/a/'] };
+  const failed = await runWorker({ plan: 'lampan_v1', stdout: [event, product], eventError: 'fixture check error' });
+  assert.equal(failed.status, 'failed');
+  assert.match(failed.error_message, /fixture check error/);
+  assert.equal(failed.product_count, 1);
+});
+
+test('preview and validation count products without creating price or URL observations', async () => {
+  const event = { type: 'lampan_url_checks', urls: ['https://lampan.se/p/a/'] };
+  for (const mode of [{ preview: true }, { validation: true }]) {
+    const run = await runWorker({ plan: 'lampan_v1', stdout: [event, product], ...mode });
+    assert.equal(run.status, 'completed');
+    assert.equal(run.product_count, 1);
+    assert.equal(run.prices.length + run.visits.length, 0);
+  }
+});
+
+test('bad prices never reach competitor staging or spoil the rest of the batch', async () => {
+  const bad = [0, -1, '12 kr', true, null, [1]].map(competitor_price => ({ ...product, competitor_price }));
+  const run = await runWorker({ plan: 'lampan_v1', stdout: [...bad, { name: 'supplier', supplier_price: 40 }, product] });
+  assert.equal(run.prices.length, 1);
+  assert.equal(run.prices[0].competitor_price, 150);
+  assert.equal(run.product_count, 1);
+});
+
+test('empty regular jobs fail even with a zero exit and no explicit error', async () => {
+  for (const mode of [{ plan: null }, { plan: 'lampan_v1' }, { preview: true }, { validation: true }]) {
+    const run = await runWorker({ ...mode, stdout: ['INFO: finished'], urlOverride: 'https://other.invalid' });
+    assert.equal(run.status, 'failed');
+    assert.match(run.error_message, /no products/);
+    assert.equal(run.product_count, 0);
+  }
+});
+
+test('stopped jobs skip launch or discard unsaved rows without replacing their terminal status', async () => {
+  for (const stop of ['before', 'during']) {
+    const run = await runWorker({ plan: 'lampan_v1', stop, stdout: Array(101).fill(product) });
+    assert.equal(run.status, 'stopped');
+    assert.equal(run.spawned, stop === 'during');
+    assert.equal(run.prices.length, 0);
+  }
 });

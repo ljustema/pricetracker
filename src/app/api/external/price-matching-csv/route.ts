@@ -44,6 +44,10 @@ function parseExportMode(rawMode: string | null): ExportMode {
   return 'priority';
 }
 
+function csvText(value: string | null | undefined) {
+  return '"' + String(value ?? '').replace(/"/g, '""') + '"';
+}
+
 /**
  * External API endpoint for downloading price matching CSV
  * Requires API key authentication
@@ -101,12 +105,10 @@ export async function GET(request: NextRequest) {
     console.log(`External API: Fetching ${mode} price matching data for user ${userId}`);
 
     // Fetch all products in batches to avoid Supabase limits
-    let allProducts: PriorityProductData[] = [];
+    const allProducts: PriorityProductData[] = [];
+    const productIds = new Set<string>();
     let currentOffset = offset;
     let hasMore = true;
-
-    // Set a longer statement timeout for complex product queries (especially after cold starts)
-    await supabase.rpc('set_statement_timeout', { p_milliseconds: 45000 }); // 45 seconds
 
     while (hasMore && allProducts.length < limit) {
       const remainingLimit = Math.min(EXPORT_BATCH_SIZE, limit - allProducts.length);
@@ -172,9 +174,20 @@ export async function GET(request: NextRequest) {
         );
       }
 
-      const batchProducts = priorityProducts || [];
-      allProducts = allProducts.concat(batchProducts);
-      
+      if (!Array.isArray(priorityProducts)) {
+        return NextResponse.json({ error: 'Invalid price export response', retryable: true }, { status: 503 });
+      }
+      const batchProducts: PriorityProductData[] = priorityProducts;
+      for (const product of batchProducts) {
+        // A concurrent scrape can change the order between OFFSET queries.
+        // Never hand the shop an inconsistent snapshot with duplicate products.
+        if (productIds.has(product.product_id)) {
+          return NextResponse.json({ error: 'Prices changed during export. Retry the export.', retryable: true }, { status: 503 });
+        }
+        productIds.add(product.product_id);
+        allProducts.push(product);
+      }
+
       // Check if we got a full batch (indicating there might be more)
       hasMore = batchProducts.length === remainingLimit;
       currentOffset += batchProducts.length;
@@ -198,22 +211,23 @@ export async function GET(request: NextRequest) {
     const csvContent = [
       headers.join(','),
       ...allProducts.map(product => [
-        `"${product.product_name?.replace(/"/g, '""') || ''}"`,
-        `"${product.product_sku || ''}"`,
-        `"${product.product_brand?.replace(/"/g, '""') || ''}"`,
-        `"${product.product_ean || ''}"`,
-        product.our_price || '',
-        product.lowest_competitor_price || '',
-        product.price_difference || '',
-        product.price_difference_percentage || '',
-        product.competitor_count || '',
-        `"${product.most_competitive_competitor_name?.replace(/"/g, '""') || ''}"`,
-        `"${product.competitor_price_verified_at || ''}"`
+        csvText(product.product_name),
+        csvText(product.product_sku),
+        csvText(product.product_brand),
+        csvText(product.product_ean),
+        product.our_price ?? '',
+        product.lowest_competitor_price ?? '',
+        product.price_difference ?? '',
+        product.price_difference_percentage ?? '',
+        product.competitor_count ?? '',
+        csvText(product.most_competitive_competitor_name),
+        csvText(product.competitor_price_verified_at)
       ].join(','))
     ].join('\n');
 
     // Set response headers for CSV download
     const responseHeaders = new Headers();
+    responseHeaders.set('Cache-Control', 'private, no-store');
     responseHeaders.set('Content-Type', 'text/csv;charset=utf-8');
     responseHeaders.set('Content-Disposition', `attachment; filename=price-matching-list-${new Date().toISOString().split('T')[0]}.csv`);
     responseHeaders.set('Access-Control-Allow-Origin', '*');

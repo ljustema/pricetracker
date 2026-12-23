@@ -3,6 +3,7 @@ import * as fs from 'fs';
 import * as path from 'path';
 import { promises as fsPromises } from 'fs';
 import * as dotenv from 'dotenv';
+import { fetchGoogleFeed, parseGoogleFeed } from './google-feed';
 import { IntegrationSyncService } from './integration-sync-service';
 import { OperationalReportService } from './operational-report-service';
 
@@ -86,12 +87,15 @@ let currentJobId: string | null = null;
 async function fetchAndProcessIntegrationJob() {
   let job: ClaimedIntegrationJobData | null = null; // Define job variable in the outer scope for the catch block
 
+  // A skipped poll must never execute the active poll's finally block.
+  // Reserve the worker before awaiting the claim RPC, which can itself be slow.
+  if (isProcessingJob) {
+    console.log(`Skipping poll - already claiming or processing integration job ${currentJobId ?? ''}`);
+    return;
+  }
+  isProcessingJob = true;
+
   try {
-    // RACE CONDITION PROTECTION: Skip if already processing a job
-    if (isProcessingJob) {
-      console.log(`Skipping poll - already processing integration job ${currentJobId}`);
-      return;
-    }
 
     // Periodically check for long periods of inactivity and log health status
     const currentTime = Date.now();
@@ -128,8 +132,6 @@ async function fetchAndProcessIntegrationJob() {
 
     job = claimedJobs[0]; // Assign the first (and should be only) claimed job
 
-    // SET JOB PROCESSING STATE - Prevent race conditions
-    isProcessingJob = true;
     currentJobId = job.id;
 
     // The job status is already 'processing' and started_at is set by the RPC function.
@@ -144,6 +146,8 @@ async function fetchAndProcessIntegrationJob() {
       .from('integrations')
       .select('*')
       .eq('id', job.integration_id)
+      .eq('user_id', job.user_id)
+      .eq('is_active', true)
       .single();
 
     if (integrationError || !integrationData) {
@@ -360,128 +364,31 @@ async function runPrestashopTest(integration: Integration, testRunLimit: number,
 
 // Helper function to run Google Feed XML test
 async function runGoogleFeedTest(integration: Integration, testRunLimit: number) {
-  const { XMLParser } = await import('fast-xml-parser');
-
-  console.log('Testing Google Feed XML connection...');
-
-  // Fetch the XML feed
-  const response = await fetch(integration.api_url, {
-    headers: {
-      'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/112.0.0.0 Safari/537.36'
-    }
-  });
-
-  if (!response.ok) {
-    throw new Error(`Failed to fetch XML feed: ${response.status} ${response.statusText}`);
-  }
-
-  const xmlContent = await response.text();
-  console.log('Google Feed XML fetched successfully');
-
-  // Parse XML with fast-xml-parser
-  const parser = new XMLParser({
-    ignoreAttributes: false,
-    attributeNamePrefix: '_',
-    parseAttributeValue: true,
-    processEntities: false,
-    htmlEntities: false,
-  });
-
-  const parsedXml = parser.parse(xmlContent);
-
-  // Extract items from the XML structure
-  let items: Record<string, unknown>[] = [];
-
-  if (parsedXml.rss?.channel?.item) {
-    items = Array.isArray(parsedXml.rss.channel.item)
-      ? parsedXml.rss.channel.item
-      : [parsedXml.rss.channel.item];
-  } else if (parsedXml.feed?.entry) {
-    items = Array.isArray(parsedXml.feed.entry)
-      ? parsedXml.feed.entry
-      : [parsedXml.feed.entry];
-  } else if (parsedXml.channel?.item) {
-    items = Array.isArray(parsedXml.channel.item)
-      ? parsedXml.channel.item
-      : [parsedXml.channel.item];
-  } else {
-    throw new Error('No product items found in XML feed. Expected RSS/channel/item or feed/entry structure.');
-  }
-
-  console.log(`Found ${items.length} items in XML feed`);
-
-  if (items.length === 0) {
-    throw new Error('No product items found in XML feed');
-  }
+  const settings = await supabase.from('user_settings').select('primary_currency')
+    .eq('user_id', integration.user_id).maybeSingle();
+  if (settings.error) throw new Error(`Cannot verify feed currency: ${settings.error.message}`);
+  const currency = (settings.data as { primary_currency?: string } | null)?.primary_currency;
+  const items = parseGoogleFeed(await fetchGoogleFeed(integration.api_url), currency);
 
   // Get a random sample of products for the test
-  const sampleItems: Record<string, unknown>[] = [];
-  const totalItems = items.length;
-  const sampleSize = Math.min(testRunLimit, totalItems);
-
-  // Create array of random indices
-  const randomIndices: number[] = [];
-  while (randomIndices.length < sampleSize) {
-    const randomIndex = Math.floor(Math.random() * totalItems);
-    if (!randomIndices.includes(randomIndex)) {
-      randomIndices.push(randomIndex);
-    }
+  const sampleSize = Math.min(testRunLimit, items.length);
+  const sampleProducts = [];
+  for (let i = 0; i < sampleSize; i++) {
+    const index = i + Math.floor(Math.random() * (items.length - i));
+    [items[i], items[index]] = [items[index], items[i]];
+    const item = items[i];
+    sampleProducts.push({
+      id: item.raw_data['g:id'] || `item-${index}`,
+      name: item.name,
+      price: item.our_retail_price,
+      wholesale_price: item.our_wholesale_price,
+      reference: item.sku || '',
+      ean13: item.ean || '',
+      manufacturer_name: item.brand || '',
+      image_url: item.image_url || '',
+      active: true,
+    });
   }
-
-  // Get items at random indices
-  for (const index of randomIndices) {
-    sampleItems.push(items[index]);
-  }
-  const sampleProducts = sampleItems.map((item, index) => {
-    // Helper function to get value from XML item
-    const getValue = (obj: Record<string, unknown> | null, key: string): string | null => {
-      if (!obj || typeof obj !== 'object') return null;
-
-      const value = obj[key];
-      if (value === undefined || value === null) return null;
-
-      if (typeof value === 'string') {
-        return value.trim();
-      }
-
-      if (typeof value === 'object' && value && '#text' in value) {
-        const textValue = (value as Record<string, unknown>)['#text'];
-        return textValue ? textValue.toString().trim() : null;
-      }
-
-      return value.toString().trim();
-    };
-
-    // Helper function to parse price from string (e.g., "350 SEK" -> 350)
-    const parsePrice = (priceStr: string | null): number | null => {
-      if (!priceStr) return null;
-
-      // Extract numeric value from price string
-      const match = priceStr.match(/[\d,]+\.?\d*/);
-      if (match) {
-        const numericValue = match[0].replace(/,/g, '');
-        const parsed = parseFloat(numericValue);
-        return isNaN(parsed) ? null : parsed;
-      }
-
-      return null;
-    };
-
-    const priceStr = getValue(item, 'g:sale_price') || getValue(item, 'g:price');
-    const costStr = getValue(item, 'g:cost_of_goods_sold');
-
-    return {
-      id: getValue(item, 'g:id') || `item-${index}`,
-      name: getValue(item, 'title') || 'Unknown Product',
-      price: parsePrice(priceStr) || 0,
-      wholesale_price: parsePrice(costStr),
-      reference: getValue(item, 'g:mpn') || '',
-      ean13: getValue(item, 'g:gtin') || '',
-      manufacturer_name: getValue(item, 'g:brand') || '',
-      image_url: getValue(item, 'g:image_link') || '',
-      active: true // Google Feed products are typically active
-    };
-  });
 
   console.log(`Processed ${sampleProducts.length} sample products for test run`);
 

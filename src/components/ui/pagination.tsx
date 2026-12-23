@@ -1,8 +1,5 @@
 "use client";
 
-import { useRouter, useSearchParams } from "next/navigation";
-import { useEffect, useState } from "react";
-
 interface PaginationProps {
   totalItems: number;
   itemsPerPage: number;
@@ -10,38 +7,7 @@ interface PaginationProps {
 }
 
 export default function Pagination({ totalItems, itemsPerPage, currentPage }: PaginationProps) {
-  const router = useRouter();
-  const searchParams = useSearchParams();
-  const [page, setPage] = useState(currentPage);
-
   const totalPages = Math.ceil(totalItems / itemsPerPage);
-
-  // Update URL when page changes
-  useEffect(() => {
-    // # Reason: Update the URL when the local 'page' state changes, but only if it's different from the initial currentPage prop.
-    if (page === currentPage) return;
-
-    // # Reason: Construct a new URLSearchParams object based on the current searchParams from the hook.
-    // Avoids synchronously accessing .entries() directly in the effect.
-    const params = new URLSearchParams(searchParams.toString());
-
-    // # Reason: Set or delete the 'page' parameter based on the new page number.
-    if (page === 1) {
-      params.delete("page");
-    } else {
-      params.set("page", page.toString());
-    }
-
-    // # Reason: Construct the new URL and push it using the router.
-    const queryString = params.toString();
-    const url = queryString ? `?${queryString}` : "";
-
-    // Use scroll: false to prevent page jumping
-    router.push(`/app-routes/products${url}`, { scroll: false });
-
-    // # Reason: Dependencies for this effect are the local 'page' state, the router instance,
-    // and the searchParams object from the hook (which is stable across renders within Suspense).
-  }, [page, router, searchParams, currentPage]); // Added currentPage to dependencies
 
   // Generate page numbers to display
   const getPageNumbers = () => {
@@ -93,9 +59,11 @@ export default function Pagination({ totalItems, itemsPerPage, currentPage }: Pa
   };
 
   const handlePageChange = (newPage: number) => {
-    if (newPage >= 1 && newPage <= totalPages) {
-      setPage(newPage);
-    }
+    if (newPage === currentPage || newPage < 1 || newPage > totalPages) return;
+    const url = new URL(window.location.href);
+    if (newPage === 1) url.searchParams.delete('page');
+    else url.searchParams.set('page', String(newPage));
+    window.history.pushState(null, '', url);
   };
 
   if (totalPages <= 1) return null;

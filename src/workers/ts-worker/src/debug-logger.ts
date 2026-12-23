@@ -88,7 +88,7 @@ export async function logToDatabase(runId: string, message: string, data: unknow
       .update({
         error_details: logEntryString // Store as string in TEXT column
       })
-      .eq('id', runId);
+      .eq('id', runId).eq('status', 'running');
 
     if (updateError) {
       debugLog(`Error updating error_details: ${updateError.message}`);

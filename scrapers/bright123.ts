@@ -9,7 +9,6 @@
  * - Handles Swedish stock status text like "Finns i lager. 1-3 arbetsdagar" and "Beställningsvara. ca 1-2 veckor"
  * - Stock data is stored in temp_competitors_scraped_data for processing by database functions
  *
- * Version 1.2.0
  */
 
 // ------------------------------------ //
@@ -227,7 +226,7 @@ const CONFIG = {
   function getMetadata(): ScriptMetadata {
     const metadata: ScriptMetadata = {
       name: "Bright123 Crawlee Scraper",
-      version: "1.1.0",
+      version: "1.1.1",
       description: "High-performance scraper for bright123.se using Crawlee framework with optimized concurrency, batch processing, improved schema.org data extraction, dynamic sitemap discovery, and memory-only storage for better performance. Includes rate limiting optimizations to prevent HTTP/2 GOAWAY errors.",
       target_url: CONFIG.SITE.BASE_URL,
       required_libraries: ["crawlee", "fast-xml-parser", "node-fetch", "yargs"],
@@ -632,37 +631,13 @@ const CONFIG = {
   // ---- PRODUCT DATA EXTRACTION ------- //
   // ------------------------------------ //
 
-  /**
-   * Clean price text to extract numeric value
-   * Optimized version with better handling of Swedish price formats
-   */
+  // Read one complete amount. parseFloat("1 299,50") would silently return 1.
   function parsePrice(priceText: string | null | undefined): number | null {
     if (!priceText) return null;
-
-    try {
-      // Remove non-numeric characters except for decimal separators
-      const cleaned = priceText
-        .replace('kr', '')
-        .replace(/\s/g, '')
-        .replace(/[^\d,\.]/g, '')
-        .replace(',', '.');
-
-      const price = parseFloat(cleaned);
-
-      if (isNaN(price)) {
-        return null;
-      }
-
-      // Sanity check for large numbers (possible formatting issues)
-      if (price > 100000) {
-        return price / 1000;
-      }
-
-      // Convert to integer if it's a whole number
-      return price % 1 === 0 ? Math.floor(price) : price;
-    } catch (error) {
-      return null;
-    }
+    const value = priceText.trim().replace(/\s*(?:kr\.?|SEK|:-)$/i, '').trim();
+    if (!/^(?:\d+|\d{1,3}(?:\s+\d{3})+)(?:[,.]\d{1,2}0*)?$/.test(value)) return null;
+    const price = Number(value.replace(/\s/g, '').replace(',', '.'));
+    return Number.isFinite(price) && price > 0 ? price : null;
   }
 
   // ------------------------------------ //
@@ -761,7 +736,7 @@ const CONFIG = {
       let productData: ScrapedProductData = {
         name: '',
         competitor_price: null,
-        currency_code: null, // Let database set user's primary currency
+        currency_code: 'SEK',
         competitor_url: url, // Updated field name to match temp_competitors_scraped_data table
         sku: null,
         brand: null,
@@ -784,52 +759,21 @@ const CONFIG = {
         productData.name = nameEl.text().trim();
       }
 
-      // Extract price
-      const priceContainer = $(CONFIG.PRODUCT_EXTRACTION.SELECTORS.PRICE.CONTAINER);
-      if (priceContainer.length > 0) {
-        // Check for discount price first
-        const discountPriceEl = priceContainer.find(CONFIG.PRODUCT_EXTRACTION.SELECTORS.PRICE.DISCOUNT_PRICE);
-
-        if (discountPriceEl.length > 0) {
-          const priceAttr = discountPriceEl.attr('content');
-
-          if (priceAttr) {
-            try {
-              productData.competitor_price = parseFloat(priceAttr);
-              productData.raw_price = priceAttr;
-            } catch (e) {
-              const priceText = discountPriceEl.text().trim();
-              productData.raw_price = priceText;
-              productData.competitor_price = parsePrice(priceText);
-            }
-          } else {
-            const priceText = discountPriceEl.text().trim();
-            productData.raw_price = priceText;
-            productData.competitor_price = parsePrice(priceText);
-          }
-        } else {
-          // Try regular price
-          const regularPriceEl = priceContainer.find(CONFIG.PRODUCT_EXTRACTION.SELECTORS.PRICE.REGULAR_PRICE);
-
-          if (regularPriceEl.length > 0) {
-            const priceAttr = regularPriceEl.attr('content');
-
-            if (priceAttr) {
-              try {
-                productData.competitor_price = parseFloat(priceAttr);
-                productData.raw_price = priceAttr;
-              } catch (e) {
-                const priceText = regularPriceEl.text().trim();
-                productData.raw_price = priceText;
-                productData.competitor_price = parsePrice(priceText);
-              }
-            } else {
-              const priceText = regularPriceEl.text().trim();
-              productData.raw_price = priceText;
-              productData.competitor_price = parsePrice(priceText);
-            }
-          }
+      // Parse discount and regular price spans separately. Desktop and mobile
+      // duplicates must agree. Combining their text could invent a new price.
+      const selectors = CONFIG.PRODUCT_EXTRACTION.SELECTORS.PRICE;
+      const priceContainer = $(selectors.CONTAINER);
+      const discounts = priceContainer.find(selectors.DISCOUNT_PRICE);
+      const amounts = discounts.length ? discounts : priceContainer.find(selectors.REGULAR_PRICE);
+      for (const element of amounts.toArray()) {
+        const raw = $(element).attr('content')?.trim() || $(element).text().trim();
+        if (!raw) continue;
+        const price = parsePrice(raw);
+        if (price === null || (productData.competitor_price !== null && productData.competitor_price !== price)) {
+          return null;
         }
+        productData.competitor_price = price;
+        productData.raw_price = raw;
       }
 
       // Extract brand
@@ -1045,8 +989,7 @@ function productPassesFilters(product: ScrapedProductData, context: ScriptContex
 
       // Abort if no URLs found
       if (productUrls.length === 0) {
-        logProgress(`No product URLs found to process. Exiting.`, 1);
-        return;
+        throw new Error('Bright123 discovery returned no product URLs');
       }
 
       // PHASE 2: Extract product data using optimized Crawlee implementation
@@ -1065,12 +1008,8 @@ function productPassesFilters(product: ScrapedProductData, context: ScriptContex
 
       // Track progress
       let processedCount = 0;
-      let batchCount = 0;
+      let emittedCount = 0;
       const totalUrls = productUrls.length;
-      const batchSize = CONFIG.PERFORMANCE.BATCH_SIZE;
-
-      // Track products for batch processing
-      const processedProducts: ScrapedProductData[] = [];
 
       // Add all product URLs to the queue
       for (const url of productUrls) {
@@ -1082,7 +1021,7 @@ function productPassesFilters(product: ScrapedProductData, context: ScriptContex
 
       // Set up progress reporting
       const progressInterval = setInterval(() => {
-        logProgress(`Phase 2: Processing products: ${processedCount}/${totalUrls} (Batch: ${batchCount})`, 2);
+        logProgress(`Phase 2: Processing products: ${processedCount}/${totalUrls} (${emittedCount} prices)`, 2);
       }, 5000);
 
       // Configure crawler for product page scraping with optimized settings
@@ -1117,35 +1056,17 @@ function productPassesFilters(product: ScrapedProductData, context: ScriptContex
             // Extract product data
             const productData = await extractProductData($, url);
 
-            if (productData) {
-              // Apply filtering
-              if (productPassesFilters(productData, context)) {
-                processedProducts.push(productData);
-
-                // Increment processed count for progress reporting
-                processedCount++;
-
-                // Check if we've reached the batch size
-                if (processedProducts.length >= batchSize) {
-                  // Write the batch to stdout (which will be captured by PriceTracker)
-                  logProgress(`Writing batch ${++batchCount} with ${processedProducts.length} products`, 2);
-
-                  // Output each product in the batch
-                  for (const product of processedProducts) {
-                    console.log(JSON.stringify(product));
-                  }
-
-                  // Clear the batch
-                  processedProducts.length = 0;
-                }
-
-                // Report progress every 10 products
-                if (processedCount % 10 === 0) {
-                  logProgress(`Processed ${processedCount}/${totalUrls} products`, 2);
-                }
-              }
-            } else {
+            if (productData && productPassesFilters(productData, context)) {
+              // The worker batches database inserts. Emit promptly so its
+              // receipt timestamp reflects when this price was observed.
+              console.log(JSON.stringify(productData));
+              emittedCount++;
+            } else if (!productData) {
               log.info(`Failed to extract product data from ${url}`);
+            }
+            processedCount++;
+            if (processedCount % 10 === 0) {
+              logProgress(`Processed ${processedCount}/${totalUrls} products`, 2);
             }
           } catch (error) {
             logError(`Error processing product ${url}`, error);
@@ -1167,24 +1088,9 @@ function productPassesFilters(product: ScrapedProductData, context: ScriptContex
       } finally {
         // Clear the progress interval
         clearInterval(progressInterval);
-
-        // Process any remaining products in the batch
-        if (processedProducts.length > 0) {
-          logProgress(`Writing final batch with ${processedProducts.length} products`, 2);
-
-          // Output each remaining product
-          for (const product of processedProducts) {
-            console.log(JSON.stringify(product));
-          }
-
-          // Clear the batch
-          processedProducts.length = 0;
-          batchCount++;
-        }
       }
 
-      logProgress(`Crawler finished. Processed ${processedCount} products in ${batchCount} batches.`, 2);
-
+      logProgress(`Crawler finished. Processed ${processedCount} pages and emitted ${emittedCount} prices.`, 2);
     } catch (error) {
       logError("Error in web scraping", error);
       throw error;

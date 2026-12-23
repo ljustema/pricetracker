@@ -122,3 +122,18 @@ and the fresh matching export.
 
 Run `node --test tests/ljusbutik-recovery.test.cjs` from the repository root
 and `npm test` in src/workers/ts-worker.
+
+## December 23, 2026
+
+The database-backed sources for Ljus och Miljö (1.8.1), Lampan (2.0.3)
+and Bright123 (1.1.1) are in `ljus-och-miljo.ts`, `lampan.ts` and
+`bright123.ts`. Preserve the existing schedule, activation, catalog plan and
+filter settings when replacing the scripts. Check the original script and
+updated_at, update only the script and version, then compare the stored source
+with the local file. Deploy the worker changes before running any previews.
+
+Ljus och Miljö reads the sitemap XML directly and validates every product
+sitemap before collecting details. An empty index, exhausted retry or missing
+detail list fails the job. The preview shares the real discovery path and
+limits product requests to 20. Discovery-only runs with no prices are allowed
+only for the existing verified Ljusbutik checkpoint case.

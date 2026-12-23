@@ -67,3 +67,42 @@ test('Lampan: does not apply an offer belonging to a different product', async (
   const result = await context.extractProductData(page({ ...product, offers: [{ url: 'https://lampan.se/p/other/', price: '1' }] }), url);
   assert.equal(result.competitor_price, 709);
 });
+
+test('Lampan: a fallback price and SKU must both belong to the selected variant', async () => {
+  const variants = [
+    { articleNumber: 'OTHER', price: 99 },
+    { articleNumber: product.sku, price: 749 },
+  ];
+  const variantPage = (sku, offers) => {
+    const $ = page({ ...product, sku, offers });
+    $('.js-price-field').remove();
+    $('body').append('<script>var productData = ' + JSON.stringify({ combinations: variants }) + ';</script>');
+    return $;
+  };
+  const discounted = await context.extractProductData(variantPage(product.sku, product.offers), url);
+  assert.equal(discounted.sku, product.sku);
+  assert.equal(discounted.competitor_price, 709);
+  const fallback = await context.extractProductData(variantPage(product.sku), url);
+  assert.equal(fallback.sku, product.sku);
+  assert.equal(fallback.competitor_price, 749);
+  assert.equal(await context.extractProductData(variantPage('MISSING'), url), null);
+  assert.equal(await context.extractProductData(variantPage(undefined), url), null);
+});
+
+test('Lampan: malformed meta prices are never truncated and foreign currencies are skipped', async () => {
+  const $ = page({ ...product, offers: undefined });
+  $('.js-price-field meta').attr('content', '1 299,50');
+  assert.equal((await context.extractProductData($, url)).competitor_price, 1299.5);
+  $('.js-price-field meta').attr('content', '12-35');
+  assert.equal(await context.extractProductData($, url), null);
+  const euro = page({ ...product, offers: [{ url, price: '70', priceCurrency: 'EUR' }] });
+  assert.equal(await context.extractProductData(euro, url), null);
+});
+
+test('Lampan: structured unavailable offers and discontinued products cannot pass the buyability filter', async () => {
+  const sold = page({ ...product, offers: [{ ...product.offers[0], availability: 'https://schema.org/OutOfStock' }] });
+  assert.equal((await context.extractProductData(sold, url)).is_available, false);
+  const gone = page(product, '<div class="product-stock"><div class="active-product-stock-item">' +
+    '<span class="product-stock-item__text">Utgången produkt</span></div></div>');
+  assert.equal((await context.extractProductData(gone, url)).is_available, false);
+});

@@ -85,7 +85,7 @@ const CONFIG = {
       AVAILABILITY: {
         SELECTOR: ".product-stock-item__text",
         IN_STOCK_TEXT: ["I lager", "Finns i lager"],
-        OUT_OF_STOCK_TEXT: ["Ej i lager", "Slut i lager", "UtgÃ¥ngen produkt"]
+        OUT_OF_STOCK_TEXT: ["Ej i lager", "Slut i lager", "Utgången produkt"]
       },
       // Add to cart button selector to check if product is buyable
       ADD_TO_CART: "#js-add-to-cart-area"
@@ -519,7 +519,7 @@ function sanitizeEAN(ean: string | null | undefined): string | null {
 function getMetadata(): ScriptMetadata {
   const metadata: ScriptMetadata = {
     name: `${CONFIG.SITE.NAME} Product Scraper`,
-    version: "2.0.0",
+    version: "2.0.3",
     description: `Product data collector for ${CONFIG.SITE.NAME} using catalog-prioritized low-rate product scraping`,
     target_url: CONFIG.SITE.BASE_URL,
     required_libraries: ["crawlee", "fast-xml-parser", "node-fetch", "yargs"],
@@ -1037,7 +1037,7 @@ async function extractProductData($: any, url: string): Promise<ScrapedProductDa
     const productData: ScrapedProductData = {
       name: '',
       competitor_price: null,
-      currency_code: null, // Let database set user's primary currency
+      currency_code: 'SEK',
       competitor_url: url,
       sku: null,
       brand: null,
@@ -1049,68 +1049,18 @@ async function extractProductData($: any, url: string): Promise<ScrapedProductDa
       raw_data: null
     };
 
-    // --- 1. Extract price from meta itemprop="price" tag (most reliable source) ---
-    const priceMetaTag = $('.js-price-field meta[itemprop="price"]');
-    if (priceMetaTag.length > 0) {
-      const metaPrice = priceMetaTag.attr('content');
-      if (metaPrice) {
-        try {
-          productData.raw_price = metaPrice;
-          const parsedPrice = parseFloat(metaPrice);
-          if (!isNaN(parsedPrice) && parsedPrice > 0) {
-            productData.competitor_price = parsedPrice;
-            logProgress(`Extracted price ${productData.competitor_price} from meta tag for ${url}`);
-          } else {
-            logProgress(`Invalid price in meta tag: "${metaPrice}" for ${url}`);
-          }
-        } catch (error) {
-          logError(`Error parsing price from meta tag: ${metaPrice}`, error);
-        }
-      }
+    function amount(raw: unknown): number | null {
+      if (typeof raw !== 'number' && typeof raw !== 'string') return null;
+      const value = String(raw).trim();
+      if (!/^(?:\d+|\d{1,3}(?:\s+\d{3})+)(?:[,.]\d{1,2}0*)?$/.test(value)) return null;
+      const price = Number(value.replace(/\s/g, '').replace(',', '.'));
+      return Number.isFinite(price) && price > 0 ? price : null;
     }
 
-    // --- 2. Extract data from productData JavaScript variable (as fallback) ---
-    // Only use this if we couldn't get the price from the meta tag
-    if (productData.competitor_price === null) {
-      logProgress(`No price found in meta tag, trying JavaScript variable for ${url}`);
-      const scriptTags = $('script').toArray();
-      for (const scriptTag of scriptTags) {
-        const scriptContent = $(scriptTag).html() || '';
-
-        // Look for the productData variable in the script
-        const match = /var\s+productData\s*=\s*(\{.*?\});/s.exec(scriptContent);
-        if (match && match[1]) {
-          try {
-            const productDataJson = JSON.parse(match[1]);
-            const combinations = productDataJson.combinations || [];
-
-            if (combinations.length > 0) {
-              // Extract price (only if not already found from meta tag)
-              if (productData.competitor_price === null) {
-                const price = combinations[0].price; // Use regular price, not campaign price
-                if (price !== undefined) {
-                  const parsedPrice = parseFloat(String(price));
-                  if (!isNaN(parsedPrice) && parsedPrice > 0) {
-                    productData.raw_price = String(price);
-                    productData.competitor_price = parsedPrice;
-                    logProgress(`Extracted fallback price ${productData.competitor_price} from JavaScript for ${url}`);
-                  } else {
-                    logProgress(`Invalid price in JavaScript data: "${price}" for ${url}`);
-                  }
-                }
-              }
-
-              // Extract SKU (article number) only if not already found from HTML
-              if (!productData.sku && combinations[0].articleNumber) {
-                productData.sku = combinations[0].articleNumber;
-                logProgress(`Extracted fallback SKU ${productData.sku} from JavaScript for ${url}`);
-              }
-            }
-          } catch (error) {
-            logError('Error parsing productData JSON', error);
-          }
-        }
-      }
+    const metaPrice = $('.js-price-field meta[itemprop="price"]').attr('content');
+    if (metaPrice) {
+      productData.raw_price = metaPrice;
+      productData.competitor_price = amount(metaPrice);
     }
 
     // --- 3. Extract SKU from HTML element with itemprop="sku" ---
@@ -1120,22 +1070,6 @@ async function extractProductData($: any, url: string): Promise<ScrapedProductDa
       if (skuText) {
         productData.sku = skuText;
         logProgress(`Extracted SKU ${productData.sku} from HTML element for ${url}`);
-      }
-    }
-
-    // --- 3b. Extract SKU from dataLayer if not found in HTML ---
-    if (!productData.sku) {
-      const scriptTags = $('script').toArray();
-      for (const scriptTag of scriptTags) {
-        const scriptContent = $(scriptTag).html() || '';
-
-        // Look for dataLayer.push with item_id or ecomm_prodid
-        const dataLayerMatch = /dataLayer\.push\(\{.*?"(?:item_id|ecomm_prodid)":"([^"]+)".*?\}\)/s.exec(scriptContent);
-        if (dataLayerMatch && dataLayerMatch[1]) {
-          productData.sku = dataLayerMatch[1];
-          logProgress(`Extracted SKU ${productData.sku} from dataLayer for ${url}`);
-          break;
-        }
       }
     }
 
@@ -1180,11 +1114,14 @@ async function extractProductData($: any, url: string): Promise<ScrapedProductDa
       });
       if (matchingOffers.length === 1) {
         const offer = matchingOffers[0];
-        const price = Number(offer.price);
-        if (Number.isFinite(price) && price > 0) {
+        if (offer.priceCurrency && String(offer.priceCurrency).trim().toUpperCase() !== 'SEK') return null;
+        if (/(?:^|\/)(?:OutOfStock|SoldOut|Discontinued)\/?$/i.test(offer.availability || '')) {
+          productData.is_available = false;
+        }
+        const price = amount(offer.price);
+        if (price !== null) {
           productData.competitor_price = price;
           productData.raw_price = String(offer.price);
-          if (typeof offer.priceCurrency === 'string') productData.currency_code = offer.priceCurrency;
         }
       }
       if (!productData.brand) {
@@ -1202,6 +1139,52 @@ async function extractProductData($: any, url: string): Promise<ScrapedProductDa
       }
       if (!productData.sku && typeof structuredProduct.sku === 'string') {
         productData.sku = structuredProduct.sku.trim() || null;
+      }
+    }
+
+    // --- 3b. Extract SKU from dataLayer if not found in HTML ---
+    if (!productData.sku) {
+      const scriptTags = $('script').toArray();
+      for (const scriptTag of scriptTags) {
+        const scriptContent = $(scriptTag).html() || '';
+
+        // Look for dataLayer.push with item_id or ecomm_prodid
+        const dataLayerMatch = /dataLayer\.push\(\{.*?"(?:item_id|ecomm_prodid)":"([^"]+)".*?\}\)/s.exec(scriptContent);
+        if (dataLayerMatch && dataLayerMatch[1]) {
+          productData.sku = dataLayerMatch[1];
+          logProgress(`Extracted SKU ${productData.sku} from dataLayer for ${url}`);
+          break;
+        }
+      }
+    }
+
+    // The first JavaScript combination can belong to a different size or
+    // colour. Resolve the page's SKU first, then use only that combination.
+    if (productData.competitor_price === null || !productData.sku) {
+      for (const scriptTag of $('script').toArray()) {
+        const match = /var\s+productData\s*=\s*(\{.*?\});/s.exec($(scriptTag).html() || '');
+        if (!match) continue;
+        try {
+          const combinations = JSON.parse(match[1]).combinations;
+          if (!Array.isArray(combinations) || !combinations.length) continue;
+          const matches = productData.sku
+            ? combinations.filter(c => String(c?.articleNumber ?? '').trim() === productData.sku)
+            : combinations;
+          if (matches.length !== 1) continue;
+          const combination = matches[0];
+          if (!productData.sku && combination?.articleNumber) {
+            productData.sku = String(combination.articleNumber).trim();
+          }
+          if (productData.competitor_price === null) {
+            const price = amount(combination?.price);
+            if (price !== null) {
+              productData.raw_price = String(combination.price);
+              productData.competitor_price = price;
+            }
+          }
+        } catch (error) {
+          logError('Error parsing productData JSON', error);
+        }
       }
     }
 

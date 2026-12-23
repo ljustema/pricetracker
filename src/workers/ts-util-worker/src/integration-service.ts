@@ -1,26 +1,19 @@
-// This is a simplified version of the integration service for the worker
-// It only includes the functions needed for the worker
+import type { SupabaseClient } from './integration-sync-service';
 
 export async function updateIntegrationStatus(
-  supabase: { from: (table: string) => { update: (data: Record<string, unknown>) => { eq: (column: string, value: string) => Promise<{ error: unknown }> } } },
+  supabase: SupabaseClient,
   integrationId: string,
-  status: 'active' | 'inactive' | 'error',
-  lastSyncStatus: 'success' | 'failed' | null = null
+  userId: string,
+  lastSyncStatus: 'success' | 'failed'
 ): Promise<void> {
-  const dataToUpdate: Record<string, unknown> = {
-    status,
-    updated_at: new Date().toISOString(),
-  };
-
-  if (lastSyncStatus) {
-    dataToUpdate.last_sync_status = lastSyncStatus;
-    dataToUpdate.last_sync_at = new Date().toISOString();
-  }
-
+  // The user can disable an integration while a long import is running.
+  const now = new Date().toISOString();
   const { error } = await supabase
     .from('integrations')
-    .update(dataToUpdate)
-    .eq('id', integrationId);
+    .update({ status: 'active', updated_at: now, last_sync_status: lastSyncStatus, last_sync_at: now })
+    .eq('id', integrationId)
+    .eq('user_id', userId)
+    .eq('is_active', true);
 
   if (error) {
     console.error('Error updating integration status:', error);

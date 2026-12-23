@@ -3,8 +3,8 @@
 import Link from "next/link";
 import Image from "next/image";
 import DeleteButton from "@/components/ui/delete-button";
-import type { Product, StockChange } from "@/lib/services/product-service"; // Import the shared type
-import { useCurrencyFormatter } from "@/hooks/useCurrencyFormatter"; // Import our new hook
+import type { StockChange } from "@/lib/services/product-service"; // Import the shared type
+import { CompetitorPrice, getCompetitorPrice, type FormatPrice, type ListedProduct } from './competitor-price';
 import { StockBadgeCompact } from "@/components/ui/stock-badge";
 
 // Removed unused CompetitorPrice interface
@@ -12,22 +12,14 @@ import { StockBadgeCompact } from "@/components/ui/stock-badge";
 // # Reason: Removed local Product interface to avoid conflict with imported type.
 
 interface ProductsTableProps {
-  products: Product[];
+  products: ListedProduct[];
+  formatPrice: FormatPrice;
   competitors: { id: string; name: string }[];
   stockData?: Map<string, StockChange[]>;
   onDelete?: (productId: string) => void;
 }
 
-export default function ProductsTable({ products, competitors, stockData, onDelete }: ProductsTableProps) {
-  const { formatPrice } = useCurrencyFormatter();
-
-  // Ensure products have competitor_prices and source_prices
-  const productsWithPrices = products.map(product => ({
-    ...product,
-    competitor_prices: product.competitor_prices || {},
-    source_prices: product.source_prices || {}
-  }));
-
+export default function ProductsTable({ products, competitors, stockData, onDelete, formatPrice }: ProductsTableProps) {
   // Handle delete callback
   const handleDelete = (productId: string) => {
     if (onDelete) {
@@ -41,19 +33,10 @@ export default function ProductsTable({ products, competitors, stockData, onDele
     const competitorPriceMap = new Map();
 
     // Calculate the average price for each competitor across all products
-    productsWithPrices.forEach(product => {
+    products.forEach(product => {
       competitors.forEach(competitor => {
         const competitorIdStr = String(competitor.id);
-        let price;
-
-        // Try to get price from source_prices first
-        const sourceData = product.source_prices?.[competitorIdStr];
-        if (sourceData) {
-          price = sourceData.price;
-        } else {
-          // Otherwise, fall back to competitor_prices
-          price = product.competitor_prices?.[competitorIdStr];
-        }
+        const price = getCompetitorPrice(product, competitorIdStr);
 
         if (price !== undefined) {
           if (!competitorPriceMap.has(competitorIdStr)) {
@@ -123,7 +106,7 @@ export default function ProductsTable({ products, competitors, stockData, onDele
           </tr>
         </thead>
         <tbody className="divide-y divide-gray-200 bg-white">
-          {productsWithPrices.map((product) => (
+          {products.map((product) => (
             <tr key={product.id} className={!product.is_active ? "bg-gray-50" : ""}>
               <td className="whitespace-nowrap px-6 py-4">
                 <div className="flex items-center">
@@ -190,85 +173,17 @@ export default function ProductsTable({ products, competitors, stockData, onDele
                   <div className="text-sm text-gray-500">-</div>
                 )}
               </td>
-              {/* Source price cells (competitors and integrations) - using sorted competitors */}
-              {sortedCompetitors.map((competitor) => {
-                // First try to get price from source_prices
-                let sourceData, price, sourceType;
-
-                // Get competitor price for this product
-                try {
-                  // Ensure competitor ID is a string
-                  const competitorIdStr = String(competitor.id);
-
-                  // Try to get price from source_prices first
-                  sourceData = product.source_prices?.[competitorIdStr];
-
-                  // If source_prices has data for this competitor, use it
-                  if (sourceData) {
-                    price = sourceData.price;
-                    sourceType = sourceData.source_type;
-                  } else {
-                    // Otherwise, fall back to competitor_prices
-                    price = product.competitor_prices?.[competitorIdStr];
-                    sourceType = "competitor";
-                  }
-
-                  // If we still don't have a price, try searching through all keys
-                  if (price === undefined) {
-                    // Try to find a matching key in source_prices
-                    const sourcePricesKeys = Object.keys(product.source_prices || {});
-                    for (const key of sourcePricesKeys) {
-                      if (key.includes(competitor.id) || competitor.id.includes(key)) {
-                        sourceData = product.source_prices?.[key];
-                        if (sourceData) {
-                          price = sourceData.price;
-                          sourceType = sourceData.source_type;
-                          break;
-                        }
-                      }
-                    }
-
-                    // If still no price, try to find a matching key in competitor_prices
-                    if (price === undefined) {
-                      const competitorPricesKeys = Object.keys(product.competitor_prices || {});
-                      for (const key of competitorPricesKeys) {
-                        if (key.includes(competitor.id) || competitor.id.includes(key)) {
-                          price = product.competitor_prices?.[key];
-                          sourceType = "competitor";
-                          break;
-                        }
-                      }
-                    }
-                  }
-                } catch (error) {
-                  console.error("Error accessing source_prices:", error);
-                  // Fall back to competitor_prices if there's an error
-                  const competitorIdStr = String(competitor.id);
-                  price = product.competitor_prices?.[competitorIdStr];
-                  sourceType = "competitor";
-                }
-
+              {sortedCompetitors.map(competitor => {
+                const price = getCompetitorPrice(product, competitor.id);
                 return (
-                  <td key={competitor.id} className="whitespace-nowrap px-6 py-4">
-                    {price !== undefined ? (
-                      <div className="flex items-center">
-                        <div className={`text-sm font-medium ${
-                          product.our_retail_price && price < product.our_retail_price
-                            ? "text-red-600"
-                            : product.our_retail_price && price > product.our_retail_price
-                              ? "text-green-600"
-                              : "text-gray-900"
-                        }`}>
-                          {formatPrice(price)}
-                        </div>
-                        {sourceType === "integration" && (
-                          <span className="ml-1 rounded-full bg-blue-100 px-1 py-0.5 text-xs text-blue-800">
-                            Int
-                          </span>
-                        )}
-                      </div>
-                    ) : (
-                      <div className="text-sm text-gray-500">-</div>
+                  <td key={competitor.id} className="whitespace-nowrap px-6 py-4 text-sm">
+                    {price === undefined ? '-' : (
+                      <CompetitorPrice
+                        price={price}
+                        ourPrice={product.our_retail_price}
+                        verifiedAt={product.competitor_verified_at?.[competitor.id]}
+                        formatPrice={formatPrice}
+                      />
                     )}
                   </td>
                 );
@@ -278,7 +193,7 @@ export default function ProductsTable({ products, competitors, stockData, onDele
                 // Get stock data for this product and competitor
                 const productStockData = stockData?.get(product.id) || [];
                 const competitorStock = productStockData.find(
-                  (stock) => stock.competitor_id === competitor.id || stock.integration_id === competitor.id
+                  (stock) => stock.competitor_id === competitor.id
                 );
 
                 return (

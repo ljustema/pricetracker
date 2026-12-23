@@ -99,9 +99,9 @@ export class ScraperService {
    * @param scraperId The ID of the scraper.
    * @param isTestRun Set to true for a test run (processes first batch only).
    */
-  static async runScraper(scraperId: string, isTestRun: boolean = false) {
+  static async runScraper(scraperId: string, userId: string, isTestRun: boolean = false) {
     // Pass the isTestRun flag to the underlying service method
-    return ScraperExecutionService.runScraper(scraperId, undefined, isTestRun);
+    return ScraperExecutionService.runScraper(scraperId, userId, isTestRun);
   }
   
   // Scraper Management

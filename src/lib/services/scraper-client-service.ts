@@ -224,63 +224,17 @@ export class ScraperClientService {
     return mockConfig;
   }
 
-  /**
-   * Start a test run for a scraper that will only process the first batch
-   * Returns a runId that can be used to track progress
-   */
-  static async startTestRun(scraperId: string, maxRetries = 3): Promise<{ runId: string }> {
-    console.log(`[ScraperClientService] Starting test run for scraper ${scraperId}`);
+  static async startTestRun(scraperId: string) {
+    return this.enqueue(scraperId, 'run-test');
+  }
 
-    let lastError: Error | null = null;
-
-    for (let attempt = 1; attempt <= maxRetries; attempt++) {
-      try {
-        // Using the new run-test endpoint
-        console.log(`[ScraperClientService] Sending request to /api/scrapers/${scraperId}/run-test (attempt ${attempt}/${maxRetries})`);
-        const response = await fetch(`/api/scrapers/${scraperId}/run-test`, {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-          },
-          body: JSON.stringify({}), // Empty JSON object to prevent parsing errors
-        });
-
-        console.log(`[ScraperClientService] Received response with status: ${response.status} ${response.statusText}`);
-
-        if (!response.ok) {
-          let errorMessage = 'Failed to start test run';
-          try {
-            const error = await response.json();
-            errorMessage = error.error || errorMessage;
-            console.error(`[ScraperClientService] Error response JSON:`, error);
-          } catch (_) {
-            // If response.json() fails, use the status text
-            errorMessage = `${errorMessage}: ${response.statusText}`;
-            console.error(`[ScraperClientService] Failed to parse error response. Status: ${response.status} ${response.statusText}`);
-          }
-          throw new Error(errorMessage);
-        }
-
-        console.log(`[ScraperClientService] Parsing response JSON`);
-        const data = await response.json();
-        console.log(`[ScraperClientService] Received runId: ${data.runId}`);
-        return { runId: data.runId };
-      } catch (error) {
-        console.error(`[ScraperClientService] Error starting test run (attempt ${attempt}/${maxRetries}):`, error);
-        lastError = error instanceof Error ? error : new Error(String(error));
-
-        // If this is not the last attempt, wait before retrying
-        if (attempt < maxRetries) {
-          const delayMs = 1000 * attempt; // Exponential backoff: 1s, 2s, 3s, etc.
-          console.log(`[ScraperClientService] Retrying in ${delayMs}ms...`);
-          await new Promise(resolve => setTimeout(resolve, delayMs));
-        }
-      }
-    }
-
-    // If we get here, all retries failed
-    console.error(`[ScraperClientService] All ${maxRetries} attempts to start test run failed`);
-    throw lastError || new Error('Failed to start test run after multiple attempts');
+  // A lost response does not imply the server failed to enqueue. Never
+  // blindly replay this POST. Status reads can still retry independently.
+  private static async enqueue(scraperId: string, action: 'run-test' | 'run-full', signal?: AbortSignal): Promise<{ runId: string }> {
+    const response = await fetch(`/api/scrapers/${scraperId}/${action}`, { method: 'POST', signal });
+    const data = await response.json();
+    if (!response.ok || !data.runId) throw new Error(data.error || 'Failed to queue scraper run');
+    return { runId: data.runId };
   }
 
   // Note: Approval method removed since scrapers can only be saved to database if already approved
@@ -306,100 +260,8 @@ export class ScraperClientService {
   }
 
 
-  /**
-   * Run a scraper with real-time progress tracking
-   * Returns a runId that can be used to poll for status updates
-   * Includes automatic retry logic for common network issues
-   */
-  static async runScraper(scraperId: string, signal?: AbortSignal, maxRetries = 5): Promise<{ runId: string }> {
-    let lastError: Error | null = null;
-
-    for (let attempt = 1; attempt <= maxRetries; attempt++) {
-      try {
-        console.log(`[ScraperClientService] Starting scraper run for ${scraperId} (attempt ${attempt}/${maxRetries})`);
-
-        // Call the API endpoint to start the scraper asynchronously
-        const response = await fetch(`/api/scrapers/${scraperId}/run-full`, {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-          },
-          body: JSON.stringify({}), // Empty JSON object to prevent parsing errors
-          signal, // Pass the abort signal if provided
-        });
-
-        if (!response.ok) {
-          const errorData = await response.json();
-          throw new Error(errorData.error || 'Failed to start scraper run');
-        }
-
-        // The response contains a runId for tracking progress
-        const result = await response.json();
-
-        if (!result.runId) {
-          throw new Error('No runId returned from server');
-        }
-
-        const runId = result.runId;
-        console.log(`[ScraperClientService] Successfully started scraper run with ID: ${runId}`);
-
-        // Wait a moment and check if the run immediately failed
-        // This helps catch the "Network error" issue before returning to the UI
-        if (attempt === 1) { // Only do this check on the first successful attempt
-          console.log(`[ScraperClientService] Waiting to verify run ${runId} started successfully...`);
-          await new Promise(resolve => setTimeout(resolve, 3000)); // Wait 3 seconds
-
-          try {
-            const statusResponse = await fetch(`/api/scrapers/${scraperId}/run/${runId}/status`, {
-              method: 'GET',
-              headers: {
-                'Content-Type': 'application/json',
-              },
-              cache: 'no-store'
-            });
-
-            if (statusResponse.ok) {
-              const statusData = await statusResponse.json();
-
-              // If the run immediately failed with a network error, retry
-              if (statusData.isComplete && statusData.status === 'failed' &&
-                  statusData.errorMessage && statusData.errorMessage.includes('Network error')) {
-                console.log(`[ScraperClientService] Run ${runId} failed immediately with network error. Retrying...`);
-
-                // Wait a bit longer before retrying to give the worker more time to initialize
-                const delayMs = 3000; // 3 seconds
-                console.log(`[ScraperClientService] Waiting ${delayMs}ms before retry...`);
-                await new Promise(resolve => setTimeout(resolve, delayMs));
-
-                // Continue to the next retry attempt
-                continue;
-              }
-            }
-          } catch (statusError) {
-            // If we can't check the status, just proceed with the current runId
-            console.warn(`[ScraperClientService] Could not verify run status: ${statusError}`);
-          }
-        }
-
-        // If we get here, either the run is still pending/running, or it failed for a reason
-        // other than the common network error, so we'll return the runId
-        return { runId: result.runId };
-      } catch (error) {
-        console.error(`[ScraperClientService] Error starting scraper run (attempt ${attempt}/${maxRetries}):`, error);
-        lastError = error instanceof Error ? error : new Error(String(error));
-
-        // If this is not the last attempt, wait before retrying
-        if (attempt < maxRetries) {
-          const delayMs = 1000 * attempt; // Exponential backoff: 1s, 2s, 3s, etc.
-          console.log(`[ScraperClientService] Retrying in ${delayMs}ms...`);
-          await new Promise(resolve => setTimeout(resolve, delayMs));
-        }
-      }
-    }
-
-    // If we get here, all retries failed
-    console.error(`[ScraperClientService] All ${maxRetries} attempts to start scraper run failed`);
-    throw lastError || new Error('Failed to start scraper run after multiple attempts');
+  static async runScraper(scraperId: string, signal?: AbortSignal) {
+    return this.enqueue(scraperId, 'run-full', signal);
   }
 
   /**

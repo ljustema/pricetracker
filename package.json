@@ -13,6 +13,8 @@
     "start": "next start",
     "start:with-options": "cross-env NODE_OPTIONS=\"--no-deprecation\" next start",
     "lint": "next lint",
+    "test": "node --test tests/*.test.cjs",
+    "test:sql": "bash scripts/test-sql.sh",
     "supabase": "bash scripts/supabase-cli.sh",
     "supabase:configure": "bash scripts/supabase-cli.sh configure-token",
     "supabase:link": "bash scripts/supabase-cli.sh link",

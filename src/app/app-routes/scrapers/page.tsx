@@ -57,7 +57,7 @@ export default function ScrapersPage() {
   const [isLoading, setIsLoading] = useState(true);
   const [isHistoryModalOpen, setIsHistoryModalOpen] = useState(false);
   const [selectedScraperId, setSelectedScraperId] = useState<string | null>(null);
-  const [activeRuns, setActiveRuns] = useState<{[key: string]: string}>({});
+  const [activeRuns, setActiveRuns] = useState<Record<string, ScraperRun>>({});
 
   // Get the router to check for refresh parameter
   const router = useRouter();
@@ -72,11 +72,11 @@ export default function ScrapersPage() {
       }
       const data = await response.json();
 
-      // Create a map of scraper IDs to run IDs
-      const activeRunsMap: {[key: string]: string} = {};
+      // The API returns the newest runs first. Keep both ID and actual queue status.
+      const activeRunsMap: Record<string, ScraperRun> = {};
       if (data && data.runs) {
         data.runs.forEach((run: ScraperRun) => {
-          activeRunsMap[run.scraper_id] = run.id;
+          activeRunsMap[run.scraper_id] ??= run;
         });
       }
 
@@ -305,11 +305,11 @@ export default function ScrapersPage() {
                     <td className="whitespace-nowrap px-3 py-4">
                       {scraper.id && activeRuns[scraper.id] ? (
                         <Link
-                          href={`/app-routes/scrapers/${scraper.id}/run?runId=${activeRuns[scraper.id!]}`}
+                          href={`/app-routes/scrapers/${scraper.id}/run?runId=${activeRuns[scraper.id!].id}`}
                           className="inline-flex items-center rounded-full px-2 text-xs font-semibold leading-5 bg-blue-100 text-blue-800 hover:bg-blue-200"
                         >
                           <span className="mr-1 h-2 w-2 rounded-full bg-blue-600 animate-pulse"></span>
-                          running
+                          {activeRuns[scraper.id].status}
                         </Link>
                       ) : (
                         <span
@@ -378,13 +378,13 @@ export default function ScrapersPage() {
                             </DropdownMenuItem>
                             <DropdownMenuItem asChild>
                               <Link
-                                href={`/app-routes/scrapers/${scraper.id}/run${scraper.id && activeRuns[scraper.id] ? `?runId=${activeRuns[scraper.id]}` : ''}`}
+                                href={`/app-routes/scrapers/${scraper.id}/run${scraper.id && activeRuns[scraper.id] ? `?runId=${activeRuns[scraper.id].id}` : ''}`}
                                 className="text-green-700 flex items-center justify-between w-full"
                               >
                                 Run Scraper
                                 {scraper.id && activeRuns[scraper.id] && (
                                   <span className="ml-2 inline-flex items-center rounded-full bg-green-100 px-2.5 py-0.5 text-xs font-medium text-green-800">
-                                    Running
+                                    {activeRuns[scraper.id].status}
                                   </span>
                                 )}
                               </Link>

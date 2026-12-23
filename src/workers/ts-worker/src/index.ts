@@ -1,6 +1,7 @@
 import 'dotenv/config';
 import { StringDecoder } from 'string_decoder';
 import { OrderedLines, KeyedTasks } from './ordered-lines';
+import { RunControl, finishClaim } from './run-control';
 import { legacyLjusbutikFailure, loadLjusbutikPlan } from './ljusbutik-catalog';
 import { debugLog, logToDatabase } from './debug-logger'; // Import our debug logger
 
@@ -156,6 +157,7 @@ interface _ScriptContext {
 
 interface _ScrapedProductData {
   name: string;
+  scraped_at: string; // Assigned by this worker when it receives the row.
   // Price fields - either competitor_price OR supplier_price should be present
   competitor_price?: number; // For competitor scrapers
   supplier_price?: number; // For supplier scrapers
@@ -167,7 +169,6 @@ interface _ScrapedProductData {
   sku?: string;
   brand?: string;
   ean?: string;
-  competitor_id?: string; // For competitor scrapers
   supplier_id?: string; // For supplier scrapers
   // Supplier-specific fields
   minimum_order_quantity?: number;
@@ -236,17 +237,15 @@ let lastPollMessageTime = 0; // To reduce polling message frequency
 
 // Job processing state to prevent race conditions
 let isProcessingJob = false;
-let currentJobId: string | null = null;
 
 async function fetchAndProcessJob() {
-  let job: ClaimedJobData | null = null; // Define job variable in the outer scope for the catch block
+  // Acquire before the first await. A skipped poll must never enter the
+  // active job's finally block and clear its lock.
+  if (isProcessingJob) return;
+  isProcessingJob = true;
+  let job: ClaimedJobData | null = null;
 
   try {
-    // RACE CONDITION PROTECTION: Skip if already processing a job
-    if (isProcessingJob) {
-      return;
-    }
-
     // Periodically check for long periods of inactivity and log health status
     const currentTime = Date.now();
     if (currentTime - lastHealthCheckTime > HEALTH_CHECK_INTERVAL_MS) {
@@ -321,9 +320,8 @@ async function fetchAndProcessJob() {
     job = claimedJobs[0]; // Assign the first (and should be only) claimed job
     const claimedJob = job;
 
-    // SET JOB PROCESSING STATE - Prevent race conditions
-    isProcessingJob = true;
-    currentJobId = job.id;
+    const control = new RunControl(supabase, job.id);
+    const preview = job.is_test_run === true || job.is_validation_run === true;
 
     // The job status is already 'running' and started_at is set by the RPC function.
     console.log(`Job ${job.id} claimed successfully via RPC. Scraper ID: ${job.scraper_id}`);
@@ -343,15 +341,18 @@ async function fetchAndProcessJob() {
     if (scraperError || !scraper || !scraper.typescript_script) {
       console.error(`Error fetching scraper script for job ${job.id}:`, scraperError || 'Script not found');
       // Update job status to 'failed'
-      await supabase
-        .from('scraper_runs')
-        .update({
+      await finishClaim(supabase, job.id, {
           status: 'failed',
           completed_at: new Date().toISOString(),
           error_message: 'Failed to fetch scraper script',
-        })
-        .eq('id', job.id);
+      });
       return; // Stop processing this job
+    }
+
+    if (!job.user_id || scraper.user_id !== job.user_id ||
+        (!scraper.supplier_id && ((!preview && !job.fetched_competitor_id) ||
+          job.fetched_competitor_id !== scraper.competitor_id))) {
+      throw new Error('Scraper owner or competitor does not match the claimed job');
     }
 
     // 4. Fetch supplier information if this is a supplier scraper
@@ -362,19 +363,17 @@ async function fetchAndProcessJob() {
           .from('suppliers')
           .select('*')
           .eq('id', scraper.supplier_id)
+          .eq('user_id', job.user_id)
           .single();
 
         if (supplierError || !supplier) {
           console.error(`Error fetching supplier info for job ${job.id}:`, supplierError || 'Supplier not found');
           // Update job status to 'failed'
-          await supabase
-            .from('scraper_runs')
-            .update({
+          await finishClaim(supabase, job.id, {
               status: 'failed',
               completed_at: new Date().toISOString(),
               error_message: 'Failed to fetch supplier information',
-            })
-            .eq('id', job.id);
+          });
           return; // Stop processing this job
         }
 
@@ -395,14 +394,11 @@ async function fetchAndProcessJob() {
       } catch (error) {
         console.error(`Error fetching supplier info for job ${job.id}:`, error);
         // Update job status to 'failed'
-        await supabase
-          .from('scraper_runs')
-          .update({
+        await finishClaim(supabase, job.id, {
             status: 'failed',
             completed_at: new Date().toISOString(),
             error_message: 'Failed to fetch supplier information',
-          })
-          .eq('id', job.id);
+        });
         return; // Stop processing this job
       }
     }
@@ -717,7 +713,8 @@ async function fetchAndProcessJob() {
         // Add a small delay before spawning the process to ensure everything is ready
         await new Promise(resolve => setTimeout(resolve, 500));
 
-        // Fix TypeScript type issues with spawn
+        // A stop may have arrived while compiling or loading the catalog.
+        if (await control.shouldStop()) return;
         const childProcess = spawn(command, args as string[], {
             stdio: ['pipe', 'pipe', 'pipe'], // stdin, stdout, stderr
             shell: false,
@@ -726,62 +723,53 @@ async function fetchAndProcessJob() {
             windowsHide: true // Hide the console window on Windows
         });
 
+        control.watch(childProcess);
         let stdoutData = '';
+        let lastReceipt = new Date().toISOString();
         let stderrData = '';
         const scriptErrors: string[] = [];
         let lastExplicitError: string | null = null;
         let legacyCoverageError: string | null = null;
+        let persistenceError: string | null = null;
+        const flushProducts = async () => {
+            if (!productsBuffer.length || await control.shouldStop()) return;
+            const batch = productsBuffer.splice(0);
+            try {
+                await saveScrapedProducts(claimedJob.id, claimedJob.user_id, claimedJob.scraper_id,
+                    claimedJob.fetched_competitor_id ?? undefined, scraper.supplier_id ?? undefined, batch, supabase, control);
+                productCount += batch.length;
+            } catch (error) {
+                if (control.stopped) return;
+                const message = 'Failed to save price batch: ' + (error instanceof Error ? error.message : String(error));
+                persistenceError ??= message;
+                scriptErrors.push(message);
+                logStructured(claimedJob.id, 'error', 'DB_BATCH_SAVE', message);
+            }
+        };
         let lastOutputTime = Date.now(); // Track last activity time
 
         // Log that the process was spawned
         debugLog(`Process spawned with PID: ${childProcess.pid || 'unknown'}`);
         // Removed excessive database logging
 
-        // Add error handler for the spawn itself
-        childProcess.on('error', (err: Error) => {
-            if (!job) return;
-            debugLog(`Process spawn error: ${err.message}`);
-            logToDatabase(job.id, `Process spawn error: ${err.message}`, { error: err.toString(), stack: err.stack });
-
-            // Make sure we update the job status on error
-            // Use direct update instead of a separate function
-            try {
-                supabase
-                    .from('scraper_runs')
-                    .update({
-                        status: 'failed',
-                        error_message: `Process spawn error: ${err.message}`,
-                        error_details: err.stack || 'No stack trace available',
-                        completed_at: new Date().toISOString()
-                    })
-                    .eq('id', job.id)
-                    .then(() => {
-                        debugLog(`Updated job status to failed after spawn error`);
-                    });
-            } catch (updateErr) {
-                const errorMessage = updateErr instanceof Error ? updateErr.message : String(updateErr);
-                debugLog(`Failed to update job status after spawn error: ${errorMessage}`);
-            }
-        });
-
         // Serialize asynchronous stdout handling and drain it before finalizing
         // the run, including discovery progress that must never count as price.
         let stdoutChain: Promise<void> = Promise.resolve();
         const stdoutDecoder = new StringDecoder('utf8');
         const { handleCatalogEvent } = await import('./catalog-events');
-        const processStdout = async (chunk: string) => {
-            lastOutputTime = Date.now(); // Update activity timestamp
+        const processStdout = async (chunk: string, receivedAt: string) => {
             stdoutData += chunk;
             // Process line by line
             let newlineIndex;
             while ((newlineIndex = stdoutData.indexOf('\n')) >= 0) {
                 const line = stdoutData.substring(0, newlineIndex).trim();
                 stdoutData = stdoutData.substring(newlineIndex + 1);
+                if (control.stopped) return;
                 if (line) {
                     if (legacyLjusbutik) legacyCoverageError ??= legacyLjusbutikFailure(line);
                     // Check if the line looks like a log message (not JSON)
                     if (line.startsWith('INFO') || line.startsWith('DEBUG') || line.startsWith('WARN') ||
-                        line.startsWith('ERROR') || (line.includes('CheerioCrawler:') && !(ljusbutik && line.startsWith('{')))) {
+                        line.startsWith('ERROR') || (line.includes('CheerioCrawler:') && !line.startsWith('{'))) {
                         // This is a log message, not a product - log it and continue
                         if (job) {
                             logStructured(job.id, 'info', 'SCRIPT_LOG', `STDOUT: ${line}`);
@@ -801,36 +789,36 @@ async function fetchAndProcessJob() {
                                     if (!ljusbutik) throw new Error('Unexpected Ljusbutik URL check event');
                                     await ljusbutik.recordChecks(product);
                                 } else {
-                                    await handleCatalogEvent(product, usesLampanCatalog, claimedJob.scraper_id, supabase);
+                                    await handleCatalogEvent(product, usesLampanCatalog, claimedJob.scraper_id, supabase, preview);
                                 }
                             } catch (error) {
                                 const message = error instanceof Error ? error.message : String(error);
+                                persistenceError ??= message;
                                 scriptErrors.push(message);
                                 logStructured(claimedJob.id, 'error', 'CATALOG_PROGRESS', message);
                             }
                             continue;
                         }
-                        // Validate product structure for both competitor and supplier scrapers
-                        const hasName = typeof product === 'object' && product !== null && product.name;
-                        const hasCompetitorPrice = product.competitor_price !== undefined && product.competitor_price !== null;
-                        const hasSupplierPrice = product.supplier_price !== undefined && product.supplier_price !== null;
-                        const hasValidPrice = hasCompetitorPrice || hasSupplierPrice;
-
-                        if (hasName && hasValidPrice) {
-                            if (!ljusbutik?.preview) {
-                                // The subprocess cannot override the job's competitor.
-                                if (ljusbutik) product.competitor_id = claimedJob.fetched_competitor_id;
-                                productsBuffer.push(product as _ScrapedProductData);
+                        const priceKey = scraper.supplier_id ? 'supplier_price' : 'competitor_price';
+                        const rawPrice = product?.[priceKey];
+                        const price = typeof rawPrice === 'string' && /^\d+(?:\.\d+)?$/.test(rawPrice.trim())
+                            ? Number(rawPrice) : rawPrice;
+                        const validPrice = typeof price === 'number' && Number.isFinite(price) &&
+                            (scraper.supplier_id ? price >= 0 : price > 0);
+                        if (typeof product?.name === 'string' && product.name.trim() && validPrice) {
+                            if (preview) {
+                                productCount++;
+                                continue;
                             }
-                            productCount++;
-
-                            // Update product count in database every 10 products
-                            if (productCount % 10 === 0 && job) {
+                            productsBuffer.push({ ...product, [priceKey]: price, scraped_at: receivedAt });
+                            if (productsBuffer.length >= DB_BATCH_SIZE && job) {
+                                await flushProducts();
+                                if (control.stopped) return;
                                 try {
                                     const updateResult = await supabase
                                         .from('scraper_runs')
                                         .update({ product_count: productCount })
-                                        .eq('id', job.id);
+                                        .eq('id', job.id).eq('status', 'running');
 
                                     if (updateResult.error) {
                                         logStructured(job.id, 'error', 'PRODUCT_COUNT_UPDATE', `Failed to update product count: ${updateResult.error.message}`);
@@ -840,37 +828,6 @@ async function fetchAndProcessJob() {
                                 } catch (err: unknown) {
                                     const errorMessage = err instanceof Error ? err.message : String(err);
                                     logStructured(job.id, 'error', 'PRODUCT_COUNT_UPDATE', `Error updating product count: ${errorMessage}`);
-                                }
-                            }
-
-                            if (productsBuffer.length >= DB_BATCH_SIZE && job) {
-                                const batchToSave = [...productsBuffer]; // Copy buffer
-                                productsBuffer.length = 0; // Clear buffer
-                                logStructured(job.id, 'info', 'DB_BATCH_SAVE', `Saving batch of ${batchToSave.length} products...`);
-                                // Use job.fetched_competitor_id from the RPC response
-                                try {
-                                    await saveScrapedProducts(job.id, job.user_id, job.scraper_id, job.fetched_competitor_id ?? undefined, scraper.supplier_id ?? undefined, batchToSave, supabase);
-                                    logStructured(job.id, 'info', 'DB_BATCH_SAVE', `Successfully inserted batch.`);
-                                } catch (err) {
-                                    const errorMessage = err instanceof Error ? err.message : String(err);
-                                    logStructured(job.id, 'error', 'DB_BATCH_SAVE', `Failed to save product batch: ${errorMessage}`);
-                                    if (ljusbutik) {
-                                        scriptErrors.push(`Failed to save Ljusbutik price batch: ${errorMessage}`);
-                                        continue;
-                                    }
-
-                                    // Check if this is a constraint violation that should abort the scraper
-                                    if (errorMessage.includes('check_price_consistency') ||
-                                        errorMessage.includes('check_at_least_one_price') ||
-                                        errorMessage.includes('check_price_type_consistency') ||
-                                        errorMessage.includes('check_exactly_one_price_type') ||
-                                        errorMessage.includes('violates check constraint')) {
-                                        logStructured(job.id, 'error', 'DB_CONSTRAINT_VIOLATION', `Database constraint violation detected. Aborting scraper to prevent data corruption.`);
-                                        throw new Error(`Database constraint violation: ${errorMessage}`);
-                                    }
-
-                                    // For other errors, log but continue (could be temporary network issues)
-                                    logStructured(job.id, 'warn', 'DB_BATCH_SAVE', `Continuing scraper despite batch save error.`);
                                 }
                             }
                         } else {
@@ -892,18 +849,21 @@ async function fetchAndProcessJob() {
         };
         childProcess.stdout?.on('data', (data: Buffer) => {
           lastOutputTime = Date.now();
-          stdoutChain = stdoutChain.then(() => processStdout(stdoutDecoder.write(data))).catch((error: unknown) => {
+          // Timestamp before queued writes or a slow database can delay this row.
+          const receivedAt = new Date(lastOutputTime).toISOString();
+          lastReceipt = receivedAt;
+          stdoutChain = stdoutChain.then(() => processStdout(stdoutDecoder.write(data), receivedAt)).catch((error: unknown) => {
             const message = error instanceof Error ? error.message : String(error);
             scriptErrors.push(message);
             logStructured(claimedJob.id, 'error', 'STDOUT_PROCESSING', message);
-            childProcess.kill();
+            control.terminate();
           });
         });
 
         // Drain complete UTF8 stderr lines and async status updates in order.
         const stderrLines = new OrderedLines(async (line: string) => {
                 line = line.trim();
-                if (!line) return;
+                if (!line || control.stopped) return;
                 stderrData += line + '\n'; // Store for potential error details
                 if (legacyLjusbutik) legacyCoverageError ??= legacyLjusbutikFailure(line);
 
@@ -926,7 +886,7 @@ async function fetchAndProcessJob() {
                                 const updateResult = await supabase
                                     .from('scraper_runs')
                                     .update({ current_phase: phase })
-                                    .eq('id', job.id);
+                                    .eq('id', job.id).eq('status', 'running');
 
                                 if (updateResult.error) {
                                     logStructured(job.id, 'error', 'PHASE_UPDATE', `Failed to update phase: ${updateResult.error.message}`);
@@ -976,7 +936,7 @@ async function fetchAndProcessJob() {
                                     total_batches: totalProgress,
                                     // Price counts come only from validated stdout product rows.
                                 })
-                                .eq('id', job.id);
+                                .eq('id', job.id).eq('status', 'running');
 
                             if (updateResult.error) {
                                 logStructured(job.id, 'error', 'PROGRESS_UPDATE', `Failed to update progress: ${updateResult.error.message}`);
@@ -1050,7 +1010,7 @@ async function fetchAndProcessJob() {
                 const message = error instanceof Error ? error.message : String(error);
                 scriptErrors.push(message);
                 logStructured(claimedJob.id, 'error', 'STDERR_PROCESSING', message);
-                childProcess.kill();
+                control.terminate();
             });
         });
 
@@ -1058,56 +1018,39 @@ async function fetchAndProcessJob() {
         await new Promise<void>((resolve, reject) => {
             const INACTIVITY_TIMEOUT_MS = 300000; // 5 minutes of inactivity
 
+            // Wait for close before releasing the job lock or cleaning up the
+            // script. An early rejection would let a second job race this one.
+            let executionError: Error | null = null;
             const timeout = setTimeout(() => {
-                if (job) {
-                    logStructured(job.id, 'error', 'JOB_TIMEOUT', `Script execution timed out after ${SCRIPT_TIMEOUT_SECONDS} seconds.`);
-                }
-                childProcess.kill(); // Use kill without signal for TypeScript compatibility
-                // Give it a moment to terminate before force killing
-                setTimeout(() => {
-                     try {
-                        // Check if process is still running and force kill if needed
-                        if (childProcess.exitCode === null) {
-                            childProcess.kill();
-                        }
-                     } catch (killError) {
-                        debugLog(`Error during force kill: ${killError}`);
-                     }
-                }, 2000);
-                reject(new Error(`Script execution timed out after ${SCRIPT_TIMEOUT_SECONDS} seconds.`));
+                executionError = new Error(`Script execution timed out after ${SCRIPT_TIMEOUT_SECONDS} seconds.`);
+                control.terminate();
             }, SCRIPT_TIMEOUT_SECONDS * 1000);
-
-            // Add inactivity timeout check
             const inactivityCheck = setInterval(() => {
-                const currentTime = Date.now();
-                if (currentTime - lastOutputTime > INACTIVITY_TIMEOUT_MS) {
-                    clearInterval(inactivityCheck);
-                    clearTimeout(timeout);
-                    if (job) {
-                        logStructured(job.id, 'error', 'INACTIVITY_TIMEOUT', `Process killed due to inactivity (no output for 5 minutes)`);
-                    }
-                    childProcess.kill();
-                    reject(new Error('Process killed due to inactivity (no output for 5 minutes)'));
+                if (Date.now() - lastOutputTime > INACTIVITY_TIMEOUT_MS) {
+                    executionError ??= new Error('Process killed due to inactivity (no output for 5 minutes)');
+                    control.terminate();
                 }
-            }, 30000); // Check every 30 seconds
+            }, 30000);
 
             childProcess.on('error', (err: Error) => {
-                clearTimeout(timeout);
-                clearInterval(inactivityCheck);
-                if (job) {
-                    logStructured(job.id, 'error', 'SUBPROCESS_ERROR', `Failed to start subprocess: ${err.message}`);
-                }
-                reject(err);
+                executionError ??= err;
+                control.terminate();
             });
 
-            childProcess.on('close', async (code: number | null) => {
+            childProcess.once('close', async (code: number | null) => {
+                control.close();
                 clearTimeout(timeout);
                 clearInterval(inactivityCheck);
                 try {
                     await stdoutChain;
                     stdoutData += stdoutDecoder.end();
-                    if ((ljusbutik || legacyLjusbutik) && stdoutData.trim()) await processStdout('\n');
+                    if (stdoutData.trim()) await processStdout('\n', lastReceipt);
                     await stderrLines.finish();
+                    if (await control.shouldStop()) {
+                        resolve();
+                        return;
+                    }
+                    if (executionError) throw executionError;
                 } catch (error) {
                     reject(error instanceof Error ? error : new Error(String(error)));
                     return;
@@ -1193,7 +1136,7 @@ async function fetchAndProcessJob() {
                     if (detailedErrorMessage) {
                         errorMessage = detailedErrorMessage;
                     } else {
-                        errorMessage = `Script execution failed with non-zero exit code TT ${code}.`;
+                        errorMessage = `Script execution failed with non-zero exit code ${code}.`;
                     }
 
                     // Create a structured error details object
@@ -1201,7 +1144,7 @@ async function fetchAndProcessJob() {
                         exitCode: code,
                         scriptErrors: scriptErrors,
                         fullStderr: stderrData.trim(),
-                        primaryError: detailedErrorMessage || `Script execution failed with non-zero exit code RR ${code}.`,
+                        primaryError: detailedErrorMessage || `Script execution failed with non-zero exit code ${code}.`,
                         command: `${command} ${args.join(' ')}`,
                         timestamp: new Date().toISOString(),
                         contextInfo: {
@@ -1219,51 +1162,10 @@ async function fetchAndProcessJob() {
                     logToDatabase(job.id, `Using error message: ${errorMessage}`);
                 }
 
-                // Save any remaining products
-                if (productsBuffer.length > 0) {
-                    const batchToSave = [...productsBuffer];
-                    productsBuffer.length = 0;
-                    logStructured(job.id, 'info', 'DB_BATCH_SAVE', `Saving final batch of ${batchToSave.length} products...`);
-                    try {
-                        await saveScrapedProducts(job.id, job.user_id, job.scraper_id, job.fetched_competitor_id ?? undefined, scraper.supplier_id ?? undefined, batchToSave, supabase);
-                        logStructured(job.id, 'info', 'DB_BATCH_SAVE', `Successfully inserted final batch.`);
-                    } catch (err) {
-                        const batchErrorMessage = err instanceof Error ? err.message : String(err);
-                        logStructured(job.id, 'error', 'DB_BATCH_SAVE', `Failed to save final product batch: ${batchErrorMessage}`);
-                        if (ljusbutik) scriptErrors.push(`Failed to save final Ljusbutik price batch: ${batchErrorMessage}`);
-
-                        // Check if this is a constraint violation that should fail the job
-                        if (batchErrorMessage.includes('check_price_consistency') ||
-                            batchErrorMessage.includes('check_at_least_one_price') ||
-                            batchErrorMessage.includes('check_price_type_consistency') ||
-                            batchErrorMessage.includes('check_exactly_one_price_type') ||
-                            batchErrorMessage.includes('violates check constraint')) {
-                            logStructured(job.id, 'error', 'DB_CONSTRAINT_VIOLATION', `Database constraint violation in final batch. Job will be marked as failed.`);
-                            finalStatus = 'failed';
-                            errorMessage = `Database constraint violation: ${batchErrorMessage}`;
-                            errorDetails = batchErrorMessage;
-                        } else if (!ljusbutik) {
-                            // For other errors, log but don't fail the job if we've processed most data successfully
-                            logStructured(job.id, 'warn', 'DB_BATCH_SAVE', `Final batch save failed but job will be marked as completed since main processing succeeded.`);
-                        }
-                    }
-                }
-
-                // Final update of product count in database
-                try {
-                    const updateResult = await supabase
-                        .from('scraper_runs')
-                        .update({ product_count: productCount })
-                        .eq('id', job.id);
-
-                    if (updateResult.error) {
-                        logStructured(job.id, 'error', 'PRODUCT_COUNT_UPDATE', `Failed to update final product count: ${updateResult.error.message}`);
-                    } else {
-                        logStructured(job.id, 'info', 'PRODUCT_COUNT_UPDATE', `Updated final product count to ${productCount}`);
-                    }
-                } catch (err: unknown) {
-                    const errorMessage = err instanceof Error ? err.message : String(err);
-                    logStructured(job.id, 'error', 'PRODUCT_COUNT_UPDATE', `Error updating final product count: ${errorMessage}`);
+                await flushProducts();
+                if (control.stopped) {
+                    resolve();
+                    return;
                 }
 
                 // Decide after the last price batch, even when the scraper exits
@@ -1273,23 +1175,18 @@ async function fetchAndProcessJob() {
                     code === 0 && productCount > 0 && !ljusbutik.discoveryComplete) {
                     scriptErrors.push('Missing Ljusbutik checkpoint or incomplete URL checks');
                 }
-                const emptyLjusbutik = ljusbutik && !ljusbutik.preview && !productCount && !ljusbutik.discoveryComplete;
-                if ((code === 0 && legacyCoverageError) ||
-                    (ljusbutik && (code !== 0 || scriptErrors.length || emptyLjusbutik))) {
+                const emptyRun = productCount === 0 && !ljusbutik?.discoveryComplete;
+                if ((code === 0 && (persistenceError || legacyCoverageError || emptyRun)) ||
+                    (ljusbutik && (code !== 0 || scriptErrors.length))) {
                     finalStatus = 'failed';
-                    errorMessage = legacyCoverageError || lastExplicitError || scriptErrors[0] || (code !== 0
-                        ? `Ljusbutik script exited unexpectedly (code ${code})` : 'Ljusbutik returned no products');
+                    errorMessage = persistenceError || legacyCoverageError || lastExplicitError || scriptErrors[0] || (code !== 0
+                        ? `Ljusbutik script exited unexpectedly (code ${code})` : 'Scraper returned no products with valid prices');
                     errorDetails = JSON.stringify({
                         exitCode: code, primaryError: errorMessage, scriptErrors, productCount, fullStderr: stderrData.trim(),
                     });
                     logStructured(job.id, 'error', 'JOB_COMPLETION', errorMessage);
                 } else if (code === 0) {
-                    // For test runs, always mark as completed even if there are script errors
-                    if (job.is_test_run) {
-                        finalStatus = 'completed';
-                        logStructured(job.id, 'info', 'JOB_COMPLETION', `Test run completed successfully. Total products processed: ${productCount}`);
-                    } else if (scriptErrors.length > 0) {
-                        // Only fail if we have actual errors AND very few products were scraped
+                    if (scriptErrors.length > 0) {
                         // This prevents failing jobs that had minor issues but still scraped successfully
                         const hasSignificantErrors = scriptErrors.some(err =>
                             err.includes("TypeError:") ||
@@ -1425,6 +1322,8 @@ async function fetchAndProcessJob() {
         }
     }
 
+    if (control.stopped) return;
+
     // 6. Final status update
     const executionTimeMs = Date.now() - startTime;
     const productsPerSecond = executionTimeMs > 0 ? (productCount / (executionTimeMs / 1000.0)) : 0;
@@ -1444,6 +1343,7 @@ async function fetchAndProcessJob() {
             execution_time_ms: executionTimeMs,
             error_message: errorMessage ? errorMessage.substring(0, 1000) : null, // Truncate error message
             products_per_second: productsPerSecond,
+            error_details: null,
         };
 
         // Add error_details if we have them
@@ -1457,13 +1357,9 @@ async function fetchAndProcessJob() {
             });
         }
 
-        // Update the database
-        await supabase
-            .from('scraper_runs')
-            .update(updateData)
-            .eq('id', job.id);
-
-        logStructured(job.id, 'info', 'COMPLETION', `Job final status updated to: ${finalStatus}.`);
+        if (await finishClaim(supabase, job.id, updateData)) {
+            logStructured(job.id, 'info', 'COMPLETION', `Job final status updated to: ${finalStatus}.`);
+        }
     } catch (updateError: unknown) {
          const errorMessage = updateError instanceof Error ? updateError.message : String(updateError);
          logStructured(job.id, 'error', 'JOB_STATUS_UPDATE', `Critical error updating final job status: ${errorMessage}`);
@@ -1491,6 +1387,7 @@ async function fetchAndProcessJob() {
                  console.error(`Failed to store error details via fallback method: ${logError}`);
              }
          }
+         throw updateError;
     }
 
   } catch (error) {
@@ -1512,15 +1409,13 @@ async function fetchAndProcessJob() {
 
             // Update the job status
             const supabaseForError = await getSupabaseClient();
-            await supabaseForError
-                .from('scraper_runs')
-                .update({
-                    status: 'failed',
-                    completed_at: new Date().toISOString(),
-                    error_message: errorObj.message.substring(0, 1000), // Truncate if needed
-                    error_details: errorDetails.substring(0, 10000) // Truncate to avoid DB limits
-                })
-                .eq('id', job.id);
+            const updated = await finishClaim(supabaseForError, job.id, {
+                status: 'failed',
+                completed_at: new Date().toISOString(),
+                error_message: errorObj.message.substring(0, 1000),
+                error_details: errorDetails.substring(0, 10000)
+            });
+            if (!updated) return;
 
             // Log the error
             logStructured(job.id, 'error', 'ERROR', 'Job marked as failed due to unhandled worker error.', errorObj);
@@ -1545,7 +1440,6 @@ async function fetchAndProcessJob() {
   } finally {
     // ALWAYS reset job processing state to prevent race conditions
     isProcessingJob = false;
-    currentJobId = null;
 
     // Simple memory logging after job completion
     if (job && job.id) {
@@ -1681,7 +1575,7 @@ async function flushLogBatchSerial(jobId: string, supabaseClient?: ReturnType<ty
                         .update({
                             error_details: errorDetailsString // Store as string in TEXT column
                         })
-                        .eq('id', jobId);
+                        .eq('id', jobId).eq('status', 'running');
                 }
             } catch (fallbackError) {
                 console.error(`${logPrefix} Fallback log update failed:`, fallbackError);
@@ -1782,13 +1676,12 @@ $$;
 
 
 // --- Function to save scraped products ---
-async function saveScrapedProducts(runId: string, userId: string, scraperId: string, competitorId: string | undefined, supplierId: string | undefined, products: _ScrapedProductData[], supabaseClient?: any) {
+async function saveScrapedProducts(runId: string, userId: string, scraperId: string, competitorId: string | undefined, supplierId: string | undefined, products: _ScrapedProductData[], supabaseClient: any, control: RunControl) {
     if (!products || products.length === 0) return;
 
     // Check if either competitorId or supplierId is provided
     if (!competitorId && !supplierId) {
-        logStructured(runId, 'error', 'DB_INSERT', `Missing competitor_id or supplier_id for run ${runId}. Cannot save products.`);
-        return;
+        throw new Error(`Missing competitor_id or supplier_id for run ${runId}. Cannot save products.`);
     }
 
     const isSupplierScraper = !!supplierId;
@@ -1824,14 +1717,14 @@ async function saveScrapedProducts(runId: string, userId: string, scraperId: str
                 availability_date: p.availability_date,
                 raw_data: p.raw_data || null,
                 raw_stock_data: p.stock_data?.raw_data || null,
-                scraped_at: new Date().toISOString(),
+                scraped_at: p.scraped_at,
             };
         } else {
             // Map to temp_competitors_scraped_data structure
             return {
                 user_id: userId,
                 scraper_id: scraperId,
-                competitor_id: p.competitor_id || competitorId!,
+                competitor_id: competitorId!,
                 name: p.name,
                 competitor_price: p.competitor_price!,
                 currency_code: p.currency_code ? p.currency_code.toUpperCase() : null,
@@ -1841,11 +1734,11 @@ async function saveScrapedProducts(runId: string, userId: string, scraperId: str
                 brand: p.brand,
                 ean: p.ean,
                 raw_data: p.raw_data || null,
-                stock_quantity: p.stock_data?.quantity || null,
+                stock_quantity: p.stock_data?.quantity ?? p.stock_quantity ?? null,
                 stock_status: p.stock_data?.status || null,
                 availability_date: p.stock_data?.availability_date || null,
                 raw_stock_data: p.stock_data?.raw_data || null,
-                scraped_at: new Date().toISOString(),
+                scraped_at: p.scraped_at,
             };
         }
     });
@@ -1863,6 +1756,9 @@ async function saveScrapedProducts(runId: string, userId: string, scraperId: str
         let success = false;
 
         while (attempt < MAX_RETRIES && !success) {
+            if (control.stopped || (attempt > 0 && await control.shouldStop())) {
+                throw new Error('Run stopped before price insert');
+            }
             attempt++;
             try {
                 logStructured(runId, 'debug', 'DB_INSERT', `Attempt ${attempt}/${MAX_RETRIES} inserting chunk ${chunkNumber} (${chunk.length} products)...`);

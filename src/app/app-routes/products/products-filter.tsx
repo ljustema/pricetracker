@@ -1,33 +1,8 @@
 "use client";
 
-import React, { useState, useEffect, useMemo } from "react";
-import type { ComplexFiltersState } from './products-client-wrapper';
+import React, { useState, useEffect } from "react";
+import type { ComplexFiltersState } from './product-filters';
 import MultiSelectDropdown from '@/components/ui/multi-select-dropdown';
-
-// Move debounce function outside the component so it doesn't get recreated on every render
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-function debounce<T extends (...args: any[]) => void>(func: T, delay: number) {
-  let timeoutId: NodeJS.Timeout | null = null;
-  // The returned function signature uses Parameters<T> to match the input function `func`
-  const debouncedFunction = (...args: Parameters<T>) => {
-    if (timeoutId) {
-      clearTimeout(timeoutId);
-    }
-    timeoutId = setTimeout(() => {
-      func(...args); // Call the original function with the correct arguments
-    }, delay);
-  };
-
-  // Add a cancel method to the debounced function
-  debouncedFunction.cancel = () => {
-    if (timeoutId) {
-      clearTimeout(timeoutId);
-      timeoutId = null;
-    }
-  };
-
-  return debouncedFunction;
-}
 
 interface ProductsFilterProps {
   brands: { id: string; name: string }[];
@@ -53,31 +28,12 @@ export default function ProductsFilter({
   const sortBy = `${currentFilters.sortBy}-${currentFilters.sortOrder}`;
 
 
-  // Use useMemo to memoize the debounced function itself
-  const debouncedSearchHandler = useMemo(
-    () => debounce((value: string) => {
-        // # Reason: Update the complex filter state in the parent.
-        onComplexFilterChange({ search: value });
-        // # Reason: The URL update will be handled by the useEffect in ProductsClientWrapper,
-        // which reacts to changes in complexFilters.
-      }, 300), // Use a shorter delay for better responsiveness
-    [onComplexFilterChange] // Depend on the stable callback prop
-  );
-
   // Local state for search input - ensure it's always a string
   const [searchValue, setSearchValue] = useState(currentFilters.search || "");
 
-  // Update local search state when currentFilters.search changes
   useEffect(() => {
-    // Make sure we're always dealing with strings to avoid controlled/uncontrolled input warnings
-    const currentSearch = currentFilters.search || "";
-    // Only update if the value is different to avoid infinite loops
-    // Don't include searchValue in the dependency array to prevent circular updates
-    if (currentSearch !== searchValue) {
-      setSearchValue(currentSearch);
-    }
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [currentFilters.search]); // Removed searchValue from dependencies
+    setSearchValue(currentFilters.search);
+  }, [currentFilters.search]);
 
   // Handler for immediate search input change (updates UI instantly)
   const handleSearchInputChange = (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -89,13 +45,13 @@ export default function ProductsFilter({
   const handleSearchSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     // Trigger search on form submission
-    debouncedSearchHandler(searchValue);
+    onComplexFilterChange({ search: searchValue });
   };
 
   // Handler for clearing the search
   const handleClearSearch = () => {
     setSearchValue("");
-    debouncedSearchHandler("");
+    onComplexFilterChange({ search: "" });
   };
 
   // Handler for resetting all filters
@@ -103,6 +59,7 @@ export default function ProductsFilter({
     setSearchValue("");
     onComplexFilterChange({
       brand: "",
+      category: "",
       competitor: [],
       supplier: [], // Add missing supplier field
       search: "",
@@ -121,7 +78,6 @@ export default function ProductsFilter({
   };
 
   // # Reason: No longer managing URL updates directly in this component.
-  // The useEffect for URL updates and the refs (isFirstRender, prevUrlRef) are removed.
 
 
   return (
@@ -197,8 +153,6 @@ export default function ProductsFilter({
               const newBrandValue = e.target.value;
               // # Reason: Update the complex filter state in the parent.
               onComplexFilterChange({ brand: newBrandValue });
-              // # Reason: The URL update will be handled by the useEffect in ProductsClientWrapper,
-              // which reacts to changes in complexFilters.
             }}
           >
             <option value="">All Brands</option>
@@ -217,8 +171,6 @@ export default function ProductsFilter({
             onChange={(selectedValues) => {
               // # Reason: Update the complex filter state in the parent.
               onComplexFilterChange({ competitor: selectedValues });
-              // # Reason: The URL update will be handled by the useEffect in ProductsClientWrapper,
-              // which reacts to changes in complexFilters.
             }}
             placeholder="All Competitors"
             label="Competitors"
@@ -233,8 +185,6 @@ export default function ProductsFilter({
             onChange={(selectedValues) => {
               // # Reason: Update the complex filter state in the parent.
               onComplexFilterChange({ supplier: selectedValues });
-              // # Reason: The URL update will be handled by the useEffect in ProductsClientWrapper,
-              // which reacts to changes in complexFilters.
             }}
             placeholder="All Suppliers"
             label="Suppliers"
@@ -261,7 +211,6 @@ export default function ProductsFilter({
                 sortBy: field,
                 sortOrder: order as 'asc' | 'desc'
               });
-              // The URL update will be handled by the useEffect in ProductsClientWrapper
             }}
           >
             {/* Use combined values like field-order */}

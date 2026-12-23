@@ -24,6 +24,7 @@ interface CSVExportDialogProps {
     search?: string;
     isActive?: boolean;
     sourceId?: string | string[];
+    supplierId?: string | string[];
     hasPrice?: boolean;
     notOurProducts?: boolean;
     sortBy?: string;
@@ -62,7 +63,8 @@ export default function CSVExportDialog({
   const hasActiveFilters = Object.entries(exportFilters).some(([key, value]) => {
     // Skip sort parameters as they're not really filters
     if (key === 'sortBy' || key === 'sortOrder') return false;
-    return value !== undefined && value !== null && value !== '';
+    if (key === 'isActive') return typeof value === 'boolean';
+    return Array.isArray(value) ? value.length > 0 : Boolean(value);
   });
 
   const handleExportCSV = async () => {
@@ -105,7 +107,7 @@ export default function CSVExportDialog({
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="sm:max-w-[500px]">
+      <DialogContent className="max-h-[90vh] overflow-y-auto sm:max-w-[500px]">
         <DialogHeader>
           <DialogTitle>Export Products to CSV</DialogTitle>
           <DialogDescription>
@@ -190,7 +192,7 @@ export default function CSVExportDialog({
                     htmlFor="competitor-prices"
                     className="text-sm leading-none peer-disabled:cursor-not-allowed peer-disabled:opacity-70"
                   >
-                    Include competitor prices
+                    Include last known competitor prices (may be older than 72 hours)
                   </label>
                 </div>
 

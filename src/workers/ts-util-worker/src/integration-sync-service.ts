@@ -1,7 +1,7 @@
 import { updateIntegrationStatus } from './integration-service';
 import { randomUUID } from 'node:crypto';
 import { insertGoogleFeedRows } from './google-feed-stage';
-import { XMLParser, XMLValidator } from 'fast-xml-parser';
+import { FeedProduct, fetchGoogleFeed, parseGoogleFeed } from './google-feed';
 
 interface SyncResult {
   success: boolean;
@@ -45,6 +45,9 @@ interface SupabaseQueryBuilder {
   delete: () => SupabaseQueryBuilder;
   eq: (column: string, value: unknown) => SupabaseQueryBuilder;
   in: (column: string, values: readonly unknown[]) => SupabaseQueryBuilder;
+  or: (filters: string) => SupabaseQueryBuilder;
+  order: (column: string, options: { ascending: boolean; nullsFirst?: boolean }) => SupabaseQueryBuilder;
+  maybeSingle: () => Promise<DatabaseResponse>;
   gte: (column: string, value: unknown) => SupabaseQueryBuilder;
   lt: (column: string, value: unknown) => SupabaseQueryBuilder;
   limit: (count: number) => SupabaseQueryBuilder;
@@ -292,7 +295,6 @@ export class IntegrationSyncService {
     if (status === 'processing') {
       // Keep the original Postgres precision for the Google Feed finalization marker.
       if (!stats) updateData.started_at = this.runStartedAt ?? new Date().toISOString();
-      else if (!this.feed) updateData.started_at = new Date().toISOString();
       // Initialize last_progress_update when starting processing
       updateData.last_progress_update = new Date().toISOString();
     } else if (status === 'completed' || status === 'failed') {
@@ -360,11 +362,29 @@ export class IntegrationSyncService {
     }
   }
 
+  // BEFORE INSERT triggers finish within each transaction. Verify even
+  // ambiguous retries against the database before any destructive cleanup.
+  private async verifyStaging(productsProcessed: number): Promise<void> {
+    if (!productsProcessed) throw new Error('No products staged');
+    const staged = () => this.supabase.from('temp_integrations_scraped_data')
+      .select('id', { count: 'exact', head: true }).eq('integration_run_id', this.runId);
+    const total = await staged();
+    if (total.error || total.count !== productsProcessed) {
+      throw new Error(`Staging verification failed: ${total.error?.message ?? `expected ${productsProcessed} rows, found ${total.count}`}`);
+    }
+    const processed = await staged().eq('status', 'processed');
+    // A few rejected identifiers are normal. A large drop risks clearing
+    // active products' prices when the cleanup matches only processed rows.
+    if (processed.error || !processed.count || processed.count < productsProcessed * 0.95) {
+      throw new Error(`Staging verification failed: ${processed.error?.message ?? `${processed.count}/${productsProcessed} rows processed`}`);
+    }
+    this.log('info', 'STAGING_COMPLETE', `Verified ${productsProcessed} rows staged, ${processed.count} processed`);
+  }
+
   /**
    * Execute the sync process for a Prestashop integration using the staged approach
    */
   private async syncPrestashop(integration: Integration): Promise<SyncResult> {
-    let productsProcessed = 0;
     let productsUpdated = 0;
     let productsCreated = 0;
 
@@ -447,33 +467,8 @@ export class IntegrationSyncService {
 
     this.log('info', 'FETCH_COMPLETE', `Fetched and processed ${totalProductsProcessed} products in ${batchNumber} batches`);
 
-    // Make sure all products are processed by calling the process function one final time
-    this.log('info', 'FINAL_PROCESSING', 'Ensuring all products are processed');
-
-    // Check if the temp_integrations_scraped_data table has any records for this run
-    const { data: stagedCount, error: countError } = await this.supabase
-      .from('temp_integrations_scraped_data')
-      .select('id')
-      .eq('integration_run_id', this.runId);
-
-    if (countError) {
-      const errorMessage = countError && typeof countError === 'object' && 'message' in countError ? (countError as { message: string }).message : 'Unknown error';
-      this.log('error', 'DB_COUNT_ERROR', `Error counting staged products: ${errorMessage}`);
-    } else {
-      const countArray = stagedCount as unknown[];
-      this.log('info', 'DB_COUNT', `Staged ${countArray?.length || 0} products for run ${this.runId}`);
-
-      // Set the processed count to the number of staged products
-      productsProcessed = countArray?.length || 0;
-    }
-
-    // Products are now automatically processed via database triggers
-    // No need for manual processing calls
-    this.log('info', 'AUTO_PROCESSING', 'Products automatically processed via database triggers');
-
-    // Wait a moment for any remaining processing to complete
-    this.log('info', 'DB_PROCESSING_WAIT', 'Waiting for processing to complete...');
-    await new Promise(resolve => setTimeout(resolve, 5000)); // Wait 5 seconds
+    const productsProcessed = totalProductsProcessed;
+    await this.verifyStaging(productsProcessed);
 
     // Compute created/updated counts from the products table using the run window.
     // The previous implementation queried temp_integrations_scraped_data with a default
@@ -505,62 +500,31 @@ export class IntegrationSyncService {
     this.log('info', 'FEED_FETCH', 'Fetching Google Feed XML');
 
     try {
-      // Fetch the XML feed
-      const response = await fetch(integration.api_url, {
-        headers: {
-          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/112.0.0.0 Safari/537.36'
-        }
-      });
-
-      if (!response.ok) {
-        throw new Error(`Failed to fetch XML feed: ${response.status} ${response.statusText}`);
-      }
-
-      const xmlContent = await response.text();
+      const xmlContent = await fetchGoogleFeed(integration.api_url);
       this.log('info', 'FEED_PARSE', 'Parsing XML feed content');
-
-      // The parser can return items from a truncated response. Never let a
-      // partial document reach the final cleanup of absent products.
-      const validation = XMLValidator.validate(xmlContent);
-      if (validation !== true) {
-        throw new Error(`Invalid Google Feed XML (${validation.err.code}, line ${validation.err.line})`);
-      }
-
-      // Parse XML with fast-xml-parser
-      const parser = new XMLParser({
-        ignoreAttributes: false,
-        attributeNamePrefix: '_',
-        parseAttributeValue: true,
-        processEntities: false,
-        htmlEntities: false,
-      });
-
-      const parsedXml = parser.parse(xmlContent);
-
-      // Extract items from the XML structure
-      let items: Record<string, unknown>[] = [];
-
-      if (parsedXml.rss?.channel?.item) {
-        items = Array.isArray(parsedXml.rss.channel.item)
-          ? parsedXml.rss.channel.item
-          : [parsedXml.rss.channel.item];
-      } else if (parsedXml.feed?.entry) {
-        items = Array.isArray(parsedXml.feed.entry)
-          ? parsedXml.feed.entry
-          : [parsedXml.feed.entry];
-      } else if (parsedXml.channel?.item) {
-        items = Array.isArray(parsedXml.channel.item)
-          ? parsedXml.channel.item
-          : [parsedXml.channel.item];
-      } else {
-        throw new Error('No product items found in XML feed. Expected RSS/channel/item or feed/entry structure.');
-      }
-
+      const settings = await this.supabase.from('user_settings').select('primary_currency')
+        .eq('user_id', this.userId).maybeSingle();
+      if (settings.error) throw new Error(`Cannot verify feed currency: ${settings.error.message}`);
+      const currency = (settings.data as { primary_currency?: string } | null)?.primary_currency;
+      const items = parseGoogleFeed(xmlContent, currency);
       this.log('info', 'FEED_ITEMS', `Found ${items.length} items in XML feed`);
 
-      if (items.length === 0) {
-        throw new Error('No product items found in XML feed');
-      }
+      // A valid but shortened snapshot can pass all per-batch checks. Compare
+      // with the last successful full run before any prices are written, then
+      // check again after deduplication before clearing absent products.
+      const last = await this.supabase.from('integration_runs').select('products_processed')
+        .eq('integration_id', this.integrationId).eq('user_id', this.userId).eq('status', 'completed')
+        .or('configuration->>is_test_run.is.null,configuration->>is_test_run.eq.false')
+        .or('configuration->>manual_upload.is.null,configuration->>manual_upload.eq.false')
+        .order('completed_at', { ascending: false, nullsFirst: false }).limit(1).maybeSingle();
+      if (last.error) throw new Error(`Cannot verify previous feed size: ${last.error.message}`);
+      const previous = (last.data as { products_processed: number } | null)?.products_processed ?? 0;
+      const verifySize = (count: number) => {
+        if (count < previous * 0.95) {
+          throw new Error(`Incomplete Google Feed: ${count} products, previous full run had ${previous}`);
+        }
+      };
+      verifySize(items.length);
 
       // Keep input offsets and progress stable even when database calls split.
       const batchSize = 100;
@@ -576,23 +540,9 @@ export class IntegrationSyncService {
         await this.updateRunStatus('processing', { productsProcessed: feed.processed });
       }
 
-      // BEFORE INSERT triggers finish within each transaction. Verify even
-      // ambiguous retries against the database before any destructive cleanup.
       const productsProcessed = feed.processed;
-      if (!productsProcessed) throw new Error('No products staged');
-      const staged = () => this.supabase.from('temp_integrations_scraped_data')
-        .select('id', { count: 'exact', head: true }).eq('integration_run_id', this.runId);
-      const total = await staged();
-      if (total.error || total.count !== productsProcessed) {
-        throw new Error(`Staging verification failed: ${total.error?.message ?? `expected ${productsProcessed} rows, found ${total.count}`}`);
-      }
-      const processed = await staged().eq('status', 'processed');
-      // A few rejected identifiers are normal. A large drop risks clearing
-      // active products' prices when the cleanup matches only processed rows.
-      if (processed.error || !processed.count || processed.count < productsProcessed * 0.95) {
-        throw new Error(`Staging verification failed: ${processed.error?.message ?? `${processed.count}/${productsProcessed} rows processed`}`);
-      }
-      this.log('info', 'STAGING_COMPLETE', `Verified ${productsProcessed} rows staged, ${processed.count} processed`);
+      verifySize(productsProcessed);
+      await this.verifyStaging(productsProcessed);
 
       // The exact matched set is known only after successful finalization.
       return {
@@ -614,47 +564,27 @@ export class IntegrationSyncService {
   /**
    * Process a batch of Google Feed XML items
    */
-  private async processGoogleFeedBatch(batch: Record<string, unknown>[], batchNumber: number, totalBatches: number, feed: FeedProgress): Promise<void> {
+  private async processGoogleFeedBatch(batch: FeedProduct[], batchNumber: number, totalBatches: number, feed: FeedProgress): Promise<void> {
     const stagedProducts = [];
     const enrichmentConcurrency = 10;
 
     for (let i = 0; i < batch.length; i += enrichmentConcurrency) {
       const chunk = batch.slice(i, i + enrichmentConcurrency);
-      const stagedChunk = await Promise.all(chunk.map(async item => {
-        const extractedData = await this.extractProductDataFromXmlItem(item);
-
-        // Skip items without required data
-        if (!extractedData.name || extractedData.name.trim() === '') {
-          return null;
-        }
-
-        return {
-          id: randomUUID(),
-          integration_run_id: this.runId,
-          integration_id: this.integrationId,
-          user_id: this.userId,
-          name: extractedData.name.trim(),
-          sku: extractedData.sku || null,
-          ean: extractedData.ean || null,
-          brand: extractedData.brand || null,
-          our_retail_price: extractedData.our_retail_price,
-          our_wholesale_price: extractedData.our_wholesale_price,
-          image_url: extractedData.image_url || null,
-          our_url: extractedData.our_url || null, // Updated field name to match database schema
-          currency_code: extractedData.currency_code || null, // Let database set user's primary currency
-          raw_data: item, // Store the entire XML item for reference
-          status: 'pending',
-          created_at: new Date().toISOString()
-        };
-      }));
-
+      const stagedChunk = await Promise.all(chunk.map(async product => ({
+        ...product,
+        sku: product.sku || await this.fetchLjustemaSupplierArticleNumber(product.our_url),
+        id: randomUUID(),
+        integration_run_id: this.runId,
+        integration_id: this.integrationId,
+        user_id: this.userId,
+        status: 'pending',
+        created_at: new Date().toISOString(),
+      })));
       stagedProducts.push(...stagedChunk);
     }
 
-    const validStagedProducts = stagedProducts.filter(product => product !== null); // Remove null entries
-
     const uniqueStagedProducts = this.filterDuplicateStagedProducts(
-      validStagedProducts,
+      stagedProducts,
       `Google Feed batch ${batchNumber}/${totalBatches}`
     );
 
@@ -700,84 +630,17 @@ export class IntegrationSyncService {
     }
   }
 
-  /**
-   * Extract product data from XML item based on Google Feed format
-   */
-  private async extractProductDataFromXmlItem(item: Record<string, unknown>) {
-    // Helper function to get value from XML item, handling both direct values and CDATA
-    const getValue = (obj: Record<string, unknown> | null, key: string): string | null => {
-      if (!obj || typeof obj !== 'object') return null;
-
-      const value = obj[key];
-      if (value === undefined || value === null) return null;
-
-      // Handle CDATA sections and direct values
-      if (typeof value === 'string') {
-        return value.trim();
-      }
-
-      // Handle objects with text content
-      if (typeof value === 'object' && value && '#text' in value) {
-        const textValue = (value as Record<string, unknown>)['#text'];
-        return textValue ? textValue.toString().trim() : null;
-      }
-
-      return value.toString().trim();
-    };
-
-    // Helper function to parse price from string (e.g., "350 SEK" -> 350)
-    const parsePrice = (priceStr: string | null): number | null => {
-      if (!priceStr) return null;
-
-      // Extract numeric value from price string
-      const match = priceStr.match(/[\d,]+\.?\d*/);
-      if (match) {
-        const numericValue = match[0].replace(/,/g, '');
-        const parsed = parseFloat(numericValue);
-        return isNaN(parsed) ? null : parsed;
-      }
-
-      return null;
-    };
-
-    // Extract data according to the mapping specified in the user request
-    const title = getValue(item, 'title');
-    const link = getValue(item, 'link');
-    const imageLink = getValue(item, 'g:image_link');
-    const price = getValue(item, 'g:price');
-    const salePrice = getValue(item, 'g:sale_price'); // Use sale price if available
-    const costOfGoodsSold = getValue(item, 'g:cost_of_goods_sold');
-    const gtin = getValue(item, 'g:gtin');
-    const brand = getValue(item, 'g:brand');
-    const mpn = getValue(item, 'g:mpn');
-    const supplierArticleNumber = mpn || await this.fetchLjustemaSupplierArticleNumber(link);
-
-    // Determine which price to use (sale price takes priority)
-    const finalPrice = salePrice || price;
-    const retailPrice = parsePrice(finalPrice);
-    const wholesalePrice = parsePrice(costOfGoodsSold);
-
-    return {
-      name: title,
-      our_url: link, // Changed from 'url' to 'our_url' to match database schema
-      image_url: imageLink,
-      our_retail_price: retailPrice,
-      our_wholesale_price: wholesalePrice,
-      ean: gtin,
-      brand: brand,
-      sku: supplierArticleNumber,
-      currency_code: null // Let database set user's primary currency, could be extracted from price string if needed
-    };
-  }
-
   private async fetchLjustemaSupplierArticleNumber(productUrl: string | null): Promise<string | null> {
-    if (!productUrl?.includes('ljustema.se')) return null;
+    if (!productUrl || !URL.canParse(productUrl)) return null;
+    const url = new URL(productUrl);
+    if (!['https:', 'http:'].includes(url.protocol) || !['ljustema.se', 'www.ljustema.se'].includes(url.hostname)) return null;
 
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), 8000);
 
     try {
       const response = await fetch(productUrl, {
+        redirect: 'error',
         signal: controller.signal,
         headers: {
           'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/112.0.0.0 Safari/537.36'
@@ -982,6 +845,7 @@ export class IntegrationSyncService {
         .select('*')
         .eq('id', this.integrationId)
         .eq('user_id', this.userId)
+        .eq('is_active', true)
         .single();
 
       if (integrationError || !integration) {
@@ -998,6 +862,7 @@ export class IntegrationSyncService {
       switch (typedIntegration.platform.toLowerCase()) {
         case 'prestashop':
           result = await this.syncPrestashop(typedIntegration);
+          preserveStagedRows = true;
           break;
 
         case 'google-feed':
@@ -1031,11 +896,8 @@ export class IntegrationSyncService {
         }
         const { data: cleanupResult, error: cleanupError } = response;
 
-        if (cleanupError) {
-          if (this.feed) throw new Error(cleanupError.message);
-          this.log('error', 'CLEANUP_ERROR', `Cleanup failed: ${cleanupError.message}`);
-          // Don't fail the entire sync if cleanup fails
-        } else if (cleanupResult && Array.isArray(cleanupResult) && cleanupResult.length > 0) {
+        if (cleanupError) throw new Error(cleanupError.message);
+        if (cleanupResult && Array.isArray(cleanupResult) && cleanupResult.length > 0) {
           const cleaned = (cleanupResult[0] as { cleaned_count?: number }).cleaned_count || 0;
           const deleted = (cleanupResult[0] as { deleted_temp_records?: number }).deleted_temp_records || 0;
           if (this.feed && deleted !== this.feed.processed) {
@@ -1046,18 +908,13 @@ export class IntegrationSyncService {
           if (this.feed) {
             await this.recordGoogleFeedStats(result, cleanupResult[0].updated_timestamps);
           }
-        } else if (this.feed) {
+        } else {
           throw new Error('Missing cleanup acknowledgement');
         }
       } catch (error) {
-        if (this.feed) {
-          const message = `Google Feed cleanup failed: ${error instanceof Error ? error.message : 'Unknown error'}`;
-          this.log('error', 'CLEANUP_ERROR', message);
-          throw new Error(message);
-        }
-        this.log('error', 'CLEANUP_EXCEPTION',
-          `Cleanup exception: ${error instanceof Error ? error.message : 'Unknown error'}`);
-        // Don't fail the entire sync if cleanup fails
+        const message = `${this.feed ? 'Google Feed' : 'PrestaShop'} cleanup failed: ${error instanceof Error ? error.message : 'Unknown error'}`;
+        this.log('error', 'CLEANUP_ERROR', message);
+        throw new Error(message);
       }
 
       // Update run status to completed
@@ -1068,13 +925,7 @@ export class IntegrationSyncService {
       });
 
       // Update integration status
-      await updateIntegrationStatus(
-        // eslint-disable-next-line @typescript-eslint/no-explicit-any
-        this.supabase as any,
-        this.integrationId,
-        'active',
-        'success'
-      );
+      await updateIntegrationStatus(this.supabase, this.integrationId, this.userId, 'success');
 
       this.log('info', 'SYNC_COMPLETE', `Sync completed. Processed: ${result.productsProcessed}, Updated: ${result.productsUpdated}, Created: ${result.productsCreated}`);
 
@@ -1108,13 +959,7 @@ export class IntegrationSyncService {
       await this.updateRunStatus('failed', { productsProcessed: this.feed?.processed }, errorMessage);
 
       // Update integration status - keep it active so it can be rescheduled
-      await updateIntegrationStatus(
-        // eslint-disable-next-line @typescript-eslint/no-explicit-any
-        this.supabase as any,
-        this.integrationId,
-        'active',
-        'failed'
-      );
+      await updateIntegrationStatus(this.supabase, this.integrationId, this.userId, 'failed');
 
       return {
         success: false,

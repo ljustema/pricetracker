@@ -15,6 +15,7 @@ import { Button } from "../ui/button";
 interface ScraperRunProgressProps {
   scraperId: string;
   runId: string;
+  onStatus?: (status: string) => void;
   onComplete?: (success: boolean, productCount: number, errorMessage: string | null) => void;
 }
 
@@ -22,6 +23,7 @@ export default function ScraperRunProgress({
   scraperId,
   runId,
   onComplete,
+  onStatus,
 }: ScraperRunProgressProps) {
   const [progress, setProgress] = useState<{
     status: string;
@@ -37,9 +39,7 @@ export default function ScraperRunProgress({
   } | null>(null);
 
   const [error, setError] = useState<string | null>(null);
-  const [pollingInterval, setPollingInterval] = useState<number>(30000); // 30 seconds - reduced frequency to lower database load
-  const [consecutiveErrors, setConsecutiveErrors] = useState<number>(0);
-  const [_stoppedPollingOnError, _setStoppedPollingOnError] = useState<boolean>(false); // Track if polling stopped due to errors
+  const [retry, setRetry] = useState(0);
   const [isStopping, setIsStopping] = useState<boolean>(false); // Track if we're in the process of stopping
 
   // Format elapsed time as mm:ss
@@ -50,27 +50,6 @@ export default function ScraperRunProgress({
     return `${minutes}:${remainingSeconds.toString().padStart(2, '0')}`;
   };
 
-  // Track simulated progress for when there's no actual progress information
-  const [simulatedProgress, setSimulatedProgress] = useState<number>(0);
-
-  // Update simulated progress every 2 seconds
-  useEffect(() => {
-    if (progress && !progress.isComplete && progress.status === 'running' &&
-        progress.currentBatch === 0 && progress.productCount === 0) {
-      const interval = setInterval(() => {
-        setSimulatedProgress(prev => {
-          // Increase by 1-3% each time, but never go above 95%
-          const increment = Math.random() * 2 + 1; // 1-3%
-          return Math.min(95, prev + increment);
-        });
-      }, 2000);
-      return () => clearInterval(interval);
-    }
-  }, [progress]);
-
-  // Store the previous phase to prevent UI flickering
-  const [prevPhase, setPrevPhase] = useState<string>('');
-
   // Determine the current phase of the scraper
   const determinePhase = useCallback((statusData = progress) => {
     if (!statusData) return { phase: 'initializing', phaseText: 'Initializing...' };
@@ -78,10 +57,13 @@ export default function ScraperRunProgress({
     if (statusData.isComplete) {
       return {
         phase: statusData.status,
-        phaseText: statusData.status === 'failed' ? 'Failed' : 'Completed'
+        phaseText: statusData.status
       };
     }
 
+    if (statusData.status === 'pending') {
+      return { phase: 'pending', phaseText: 'Waiting for an available worker' };
+    }
     // Check if we're in the URL collection phase or product processing phase
     if (statusData.status === 'running') {
       // If we have explicit phase information from the API, use it
@@ -112,207 +94,47 @@ export default function ScraperRunProgress({
     return { phase: statusData.status, phaseText: statusData.status };
   }, [progress]);
 
-  // Calculate progress percentage
-  const calculateProgress = useCallback(() => {
-    if (!progress) return 0;
-
-    // If the run is complete, return 100%
-    if (progress.isComplete) {
-      return progress.status === 'failed' ? 0 : 100;
-    }
-
-    const { phase } = determinePhase();
-
-    // Different progress calculation based on the phase
-    if (phase === 'collecting-urls') {
-      // During URL collection, use a slow-moving progress bar (max 30%)
-      if (progress.currentBatch > 0) {
-        // If we have some batches, use that for a rough estimate
-        return Math.min(30, Math.round((progress.currentBatch / 10) * 30));
-      }
-      // Otherwise use simulated progress capped at 30%
-      return Math.min(30, simulatedProgress / 3);
-    }
-
-    // For product processing phase
-    if (phase === 'processing-products') {
-      // Start at 30% (URL collection complete)
-      const baseProgress = 30;
-
-      // If we have actual progress information, use it for the remaining 70%
-      if (progress.totalBatches && progress.productCount > 0) {
-        // Use product count as the primary metric (totalBatches now represents total products)
-        const totalProducts = progress.totalBatches;
-        const currentProducts = progress.productCount;
-
-        if (totalProducts > 0) {
-          const processingProgress = Math.round((currentProducts / totalProducts) * 70);
-          return Math.min(100, baseProgress + processingProgress);
-        }
-
-        // Use batch information for cases with few products
-        const processingProgress = Math.round((progress.currentBatch / progress.totalBatches) * 70);
-        return Math.min(100, baseProgress + processingProgress);
-      }
-
-      // If we have batch information but no total, estimate
-      if (progress.currentBatch > 0) {
-        // Assume at least 5 batches, but scale up if we've seen more
-        const estimatedTotal = Math.max(5, progress.currentBatch * 1.5);
-        const processingProgress = Math.round((progress.currentBatch / estimatedTotal) * 70);
-        return Math.min(95, baseProgress + processingProgress);
-      }
-
-      // If we have product count but no batch information
-      if (progress.productCount > 0) {
-        // Estimate progress based on product count
-        // Assume at least 100 products for a full run
-        const processingProgress = Math.round((progress.productCount / 100) * 70);
-        return Math.min(95, baseProgress + processingProgress);
-      }
-
-      // Default to 30% if we're in processing phase but don't have metrics yet
-      return baseProgress;
-    }
-
-    // If we have no actual progress information, use simulated progress
-    if (progress.status === 'running') {
-      return simulatedProgress;
-    }
-
-    return 0;
-  }, [progress, simulatedProgress, determinePhase]);
-
-  // Poll for status updates
-  const fetchStatus = useCallback(async () => {
-    try {
-      const status = await ScraperClientService.getScraperRunStatus(scraperId, runId);
-
-      // Determine the current phase before updating state
-      const currentPhase = status ? determinePhase(status).phase : '';
-
-      // Create a stabilized status to prevent flickering
-      const stabilizedStatus = { ...status };
-
-      // Stabilize batch values - use a consistent approach to prevent flickering
-
-      // Simplified: Just use the status as-is since we're now consistent with product counts
-      // No complex batch tracking needed
-
-      // Only update the phase if it's a meaningful change
-      // This prevents flickering between phases
-      if (prevPhase === 'processing-products' && currentPhase === 'collecting-urls' && status.currentBatch > 0) {
-        // Don't go backwards from processing to collecting
-        setPrevPhase('processing-products');
-        setProgress(stabilizedStatus);
-      } else {
-        // Normal update
-        setProgress(stabilizedStatus);
-        setPrevPhase(currentPhase);
-      }
-
-      // Reset consecutive errors counter on success
-      setConsecutiveErrors(0);
-
-      // If the run is complete, call the onComplete callback
-      if (status.isComplete) {
-        if (onComplete) {
-          // Consider both 'success' and 'completed' as successful statuses
-          const isSuccess = status.status === 'success' || status.status === 'completed';
-          console.log(`[ScraperRunProgress] Run is complete with status: ${status.status}, isSuccess: ${isSuccess}, productCount: ${status.productCount}`);
-          onComplete(isSuccess, status.productCount, status.errorMessage);
-        }
-      }
-    } catch (err) {
-      console.error("Error fetching run status:", err);
-      const errorMessage = err instanceof Error ? err.message : "Failed to get run status";
-
-      // Check if this is a temporary connection issue
-      const isConnectionIssue = errorMessage.includes('still running in the background') ||
-                               errorMessage.includes('Connection timed out') ||
-                               errorMessage.includes('SyntaxError') ||
-                               errorMessage.includes('Unexpected end of JSON');
-
-      // Don't set error immediately - only after multiple consecutive failures
-      // This prevents brief network hiccups from showing errors to the user
-
-      // For connection issues, increment the counter more slowly
-      if (isConnectionIssue) {
-        // Only increment every other error for connection issues
-        setConsecutiveErrors(prev => prev + 0.5);
-        console.log('Temporary connection issue detected, continuing to poll');
-      } else {
-        // For other errors, increment normally
-        setConsecutiveErrors(prev => prev + 1);
-      }
-
-      // Only show error to user after 3 consecutive failures
-      if (consecutiveErrors >= 3) {
-        setError(`${errorMessage} - The scraper is still running in the background. You can refresh the page to reconnect.`);
-      }
-
-      // If we've had too many consecutive errors, slow down polling but don't stop completely
-      const MAX_ERRORS = 12; // Increase tolerance for long-running jobs
-      if (consecutiveErrors >= MAX_ERRORS) {
-        console.error(`Reached ${MAX_ERRORS} consecutive errors, slowing down polling.`);
-        // Slow down polling to once every 60 seconds instead of stopping completely
-        setPollingInterval(60000);
-
-        // Don't mark as stopped - we want to keep trying
-        // Don't call onComplete - the job might still be running
-
-        // Update the error message to be more informative
-        setError(`Connection issues detected. The scraper is still running in the background. You can refresh the page to reconnect or check the database for results later.`);
-        return;
-      }
-
-      // Increase polling interval on error to avoid hammering the server
-      // For connection issues, increase more slowly
-      if (isConnectionIssue) {
-        setPollingInterval(prev => Math.min(prev * 1.2, 60000));
-      } else {
-        setPollingInterval(prev => Math.min(prev * 1.5, 60000));
-      }
-    }
-  }, [scraperId, runId, onComplete, consecutiveErrors, determinePhase, prevPhase]);
-
-  // Set up polling
+  // One self-scheduling poll per run. Updating progress must never restart the
+  // effect immediately, or it creates an unbounded request loop.
   useEffect(() => {
-    // Don't set up polling if polling interval is 0 or if the run is already complete
-    if (pollingInterval === 0 || progress?.isComplete) {
-      return;
+    let disposed = false;
+    let timer: ReturnType<typeof setTimeout>;
+    let failures = 0;
+
+    async function poll() {
+      try {
+        const status = await ScraperClientService.getScraperRunStatus(scraperId, runId);
+        if (disposed) return;
+        const isComplete = status.isComplete || ['success', 'completed', 'failed', 'stopped'].includes(status.status);
+        setError(null);
+        setProgress({ ...status, isComplete });
+        onStatus?.(status.status);
+        failures = 0;
+        if (isComplete) {
+          const success = ['success', 'completed'].includes(status.status);
+          onComplete?.(success, status.productCount, status.errorMessage);
+          return;
+        }
+        timer = setTimeout(poll, status.status === 'pending' ? 5000 : 30000);
+      } catch {
+        if (disposed) return;
+        failures++;
+        if (failures >= 3) setError('Could not confirm scraper status. Retrying in the background.');
+        timer = setTimeout(poll, Math.min(60000, failures * 15000));
+      }
     }
 
-    // Fetch status immediately
-    fetchStatus();
-
-    // Set up polling interval
-    const intervalId = setInterval(fetchStatus, pollingInterval);
-
-    // Clean up on unmount or when polling stops
+    void poll();
     return () => {
-      clearInterval(intervalId);
+      disposed = true;
+      clearTimeout(timer);
     };
-  }, [fetchStatus, pollingInterval, progress?.isComplete]);
+  }, [scraperId, runId, onStatus, onComplete, retry]);
 
-  // Stop polling only when the run is complete
-  useEffect(() => {
-    if (progress?.isComplete) {
-      setPollingInterval(0); // Ensure interval is 0
-      console.log(`Polling stopped. Reason: Run complete`);
-    }
-  }, [progress?.isComplete]);
-
-  // Add a manual retry button functionality
-  const handleManualRetry = useCallback(() => {
-    console.log("Manual retry requested by user");
-    setError(null); // Clear any existing error
-    setConsecutiveErrors(0); // Reset error counter
-    setPollingInterval(30000); // Reset polling interval
-
-    // Immediately try to fetch status
-    fetchStatus();
-  }, [fetchStatus]);
+  function handleManualRetry() {
+    setError(null);
+    setRetry(previous => previous + 1);
+  }
 
   // Add stop scraper functionality
   const handleStopScraper = useCallback(async () => {
@@ -336,14 +158,14 @@ export default function ScraperRunProgress({
       });
 
       // Fetch status immediately to get the updated state
-      fetchStatus();
+      setRetry(previous => previous + 1);
     } catch (error) {
       console.error("Error stopping scraper:", error);
       setError("Failed to stop scraper. Please try again.");
     } finally {
       setIsStopping(false);
     }
-  }, [scraperId, runId, progress, isStopping, fetchStatus]);
+  }, [scraperId, runId, progress, isStopping]);
 
   if (error) {
     return (
@@ -365,7 +187,7 @@ export default function ScraperRunProgress({
                 Retry Connection
               </button>
               <span className="ml-3 text-xs text-gray-500">
-                The scraper is still running in the background even if this page shows an error.
+                Closing the page does not stop a queued or running scraper.
               </span>
             </div>
           </div>
@@ -383,7 +205,9 @@ export default function ScraperRunProgress({
     );
   }
 
-  const progressPercent = calculateProgress();
+  const progressPercent = progress.totalBatches && progress.totalBatches > 0
+    ? Math.min(100, Math.round(100 * progress.productCount / progress.totalBatches))
+    : null;
 
   return (
     <div className="space-y-4">
@@ -403,8 +227,8 @@ export default function ScraperRunProgress({
               {progress.isComplete
                 ? progress.status === 'success' || progress.status === 'completed'
                   ? 'Scrape completed successfully'
-                  : 'Scrape failed'
-                : 'Scraping in progress...'}
+                  : progress.status === 'stopped' ? 'Scrape stopped' : 'Scrape failed'
+                : progress.status === 'pending' ? 'Scrape queued' : 'Scraping in progress...'}
             </span>
             {!progress.isComplete && (
               <span className="text-sm text-gray-600 block">
@@ -419,44 +243,17 @@ export default function ScraperRunProgress({
         </div>
       </div>
 
-      <div className="space-y-2">
-        <div className="flex justify-between text-sm">
-          <span>Progress</span>
-          {!progress.isComplete && determinePhase().phase === 'collecting-urls' ? (
-            <span>URL Collection</span>
-          ) : (
+      {!progress.isComplete && progressPercent !== null && determinePhase().phase === 'processing-products' && (
+        <div className="space-y-2">
+          <div className="flex justify-between text-sm">
+            <span>Product processing</span>
             <span>{progressPercent}%</span>
-          )}
+          </div>
+          <div className="w-full bg-gray-200 rounded-full h-2.5">
+            <div className="h-2.5 rounded-full bg-indigo-600" style={{ width: `${progressPercent}%` }} />
+          </div>
         </div>
-        {/* Different UI based on phase */}
-        {!progress.isComplete && determinePhase().phase === 'collecting-urls' ? (
-          <div className="flex items-center justify-center py-2 bg-gray-50 rounded-md border border-gray-200">
-            <div className="animate-spin rounded-full h-5 w-5 border-b-2 border-indigo-600 mr-3"></div>
-            <span className="text-sm text-gray-600">Collecting URLs...</span>
-          </div>
-        ) : (
-          <div className="w-full bg-gray-200 rounded-full h-2.5 relative">
-            {/* Main progress bar */}
-            <div
-              className={`h-2.5 rounded-full ${
-                progress.isComplete
-                  ? progress.status === 'success' || progress.status === 'completed'
-                    ? 'bg-green-500'
-                    : 'bg-red-500'
-                  : 'bg-indigo-600'
-              }`}
-              style={{ width: `${progressPercent}%` }}
-            ></div>
-          </div>
-        )}
-
-        {/* Phase labels - only show when in processing phase or complete */}
-        {(progress.isComplete || determinePhase().phase === 'processing-products') && (
-          <div className="flex justify-end text-xs text-gray-500 mt-1">
-            <div>Product Processing</div>
-          </div>
-        )}
-      </div>
+      )}
 
       <div className="grid grid-cols-2 gap-4 text-sm">
         <div>
@@ -512,7 +309,7 @@ export default function ScraperRunProgress({
       )}
 
       <div className="mt-4 text-xs text-gray-500">
-        <p>Note: The scraper continues running in the background even if this page shows connection issues or is closed. Scraper jobs will automatically timeout after 2 hours if not completed.</p>
+        <p>Note: Closing this page does not stop a queued or running scraper.</p>
       </div>
 
       {progress.progressMessages.length > 0 && (
@@ -540,7 +337,7 @@ export default function ScraperRunProgress({
         </div>
       )}
 
-      {progress.errorMessage && (
+      {progress.status !== 'stopped' && progress.errorMessage && (
         <div className={`p-3 rounded-md ${progress.errorMessage.startsWith('INFO:') ? 'bg-blue-50' : 'bg-red-50'}`}>
           <div className="flex">
             <div className="flex-shrink-0">
@@ -628,7 +425,7 @@ export default function ScraperRunProgress({
       )}
       <div className="flex space-x-3 mt-4">
         {/* Stop button - only show when scraper is running */}
-        {progress && !progress.isComplete && progress.status === 'running' && (
+        {progress && !progress.isComplete && ['running', 'pending', 'initializing'].includes(progress.status) && (
           <Button
             variant="destructive"
             onClick={handleStopScraper}

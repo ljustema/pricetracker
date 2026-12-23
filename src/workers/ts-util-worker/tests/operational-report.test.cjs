@@ -92,3 +92,12 @@ test('a different hostname keeps the original combined count even if the scraper
     assert.match(result[0].detail, /^25 .*Maja/);
   }
 });
+
+test('test runs never inflate production counts or hide a real rejection rate', async () => {
+  const summary = await fixture({ runs: [
+    { product_count: 100 }, { product_count: 6000, is_test_run: true },
+    { status: 'failed', is_test_run: true }
+  ], ean: 40 }).buildSummary('u');
+  assert.equal(summary.scraperRuns.length, 1);
+  assert.deepEqual(summary.issues.map(i => i.category), ['Scraper rows rejected']);
+});

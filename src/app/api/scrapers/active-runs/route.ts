@@ -8,7 +8,7 @@ export async function GET(_req: NextRequest) {
   try {
     // Check authentication
     const session = await getServerSession(authOptions);
-    if (!session?.user) {
+    if (!session?.user?.id) {
       return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
     }
 
@@ -20,7 +20,7 @@ export async function GET(_req: NextRequest) {
       .from('scraper_runs')
       .select('id, scraper_id, status, started_at')
       .eq('user_id', userId)
-      .in('status', ['running', 'initializing'])
+      .in('status', ['pending', 'initializing', 'running'])
       .order('started_at', { ascending: false });
 
     if (error) {

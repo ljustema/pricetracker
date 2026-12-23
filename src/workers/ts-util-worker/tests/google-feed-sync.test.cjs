@@ -8,7 +8,7 @@ const startedAt = '2026-12-21T09:00:00.123456+00:00';
 const item = id => `<item><title>Product ${id}</title><g:gtin>${id}</g:gtin><g:price>42 SEK</g:price></item>`;
 
 async function run(t, { size = 100, extra = '', inserts = [], cleanup = [], missing = 0, rejected = 0, fetchError = false,
-  matched = size - rejected, products = [], statsError = null } = {}) {
+  matched = size - rejected, products = [], statsError = null, previous, previousError = null, currency = 'SEK' } = {}) {
   const calls = [], updates = [], commits = new Set(), cleanups = [], deletes = [], productQueries = [];
   let now = Date.now();
   t.mock.method(Date, 'now', () => now);
@@ -23,7 +23,7 @@ async function run(t, { size = 100, extra = '', inserts = [], cleanup = [], miss
   });
   const db = {
     from(table) {
-      const filters = {};
+      const filters = {}, or = [];
       let selectOptions, createdSince;
       return {
         select(_, options) { selectOptions = options; return this; },
@@ -31,6 +31,22 @@ async function run(t, { size = 100, extra = '', inserts = [], cleanup = [], miss
         in(key, values) { filters[key] = values; return this; },
         gte(key, value) { if (key === 'created_at') createdSince = value; return this; },
         lt() { return this; },
+        or(expression) { or.push(expression); return this; },
+        order(key, options) { assert.equal(key, 'completed_at'); assert.equal(options.ascending, false); return this; },
+        limit(n) { assert.equal(n, 1); return this; },
+        async maybeSingle() {
+          if (table === 'user_settings') {
+            assert.deepEqual(filters, { user_id: 'user' });
+            return { data: { primary_currency: currency } };
+          }
+          assert.equal(table, 'integration_runs');
+          assert.deepEqual(filters, { user_id: 'user', integration_id: 'feed', status: 'completed' });
+          assert.deepEqual(or, [
+            'configuration->>is_test_run.is.null,configuration->>is_test_run.eq.false',
+            'configuration->>manual_upload.is.null,configuration->>manual_upload.eq.false',
+          ]);
+          return { data: previous ? { products_processed: previous } : null, error: previousError };
+        },
         single: async () => ({ data: { api_url: url, platform: 'google-feed' } }),
         update(values) { updates.push(structuredClone(values)); return this; },
         delete() { deletes.push(filters); return this; },
@@ -213,4 +229,67 @@ test('PrestaShop keeps its staging RPC and retries the full batch', async t => {
   const rows = [{ sku: 'first' }, { sku: 'second' }];
   await service.stageBatchWithRetry(rows, 1, 1);
   assert.deepEqual(calls, Array(2).fill({ name: 'stage_integration_batch', args: { p_rows: rows, p_run_id: 'run' } }));
+});
+
+test('valid XML that lost over 5% of the previous full snapshot stops before price writes', async t => {
+  const { calls, result, cleanups } = await run(t, { size: 94, previous: 100 });
+  assert.equal(result.success, false);
+  assert.match(result.errorMessage, /previous full run had 100/);
+  assert.equal(calls.length, 0);
+  assert.equal(cleanups.length, 0);
+});
+
+test('the 95% threshold is inclusive', async t => {
+  const { result, cleanups } = await run(t, { size: 95, previous: 100 });
+  assert.equal(result.success, true);
+  assert.equal(cleanups.length, 1);
+});
+
+test('a sufficiently large raw feed must still pass the size check after deduplication', async t => {
+  const { result, cleanups } = await run(t, { size: 94, previous: 100, extra: item(1001) });
+  assert.equal(result.success, false);
+  assert.equal(cleanups.length, 0);
+});
+
+test('an error reading baseline size stops the import before writing prices', async t => {
+  const { result, cleanups, calls } = await run(t, { previousError: gateway });
+  assert.equal(result.success, false);
+  assert.match(result.errorMessage, /Cannot verify previous feed size/);
+  assert.equal(calls.length, 0);
+  assert.equal(cleanups.length, 0);
+});
+
+for (const extra of [
+  '<item><g:price>42 SEK</g:price></item>',
+  '<item><title>X</title><g:price>-5 SEK</g:price></item>',
+  '<item><title>X</title><g:price>450 EUR</g:price></item>',
+  '<item><title>X</title><g:price>450 SEK</g:price><g:sale_price>1,2,3 SEK</g:sale_price></item>',
+]) {
+  test(`invalid last item stops before the first product is staged: ${extra}`, async t => {
+    const { result, cleanups, calls } = await run(t, { size: 150, extra });
+    assert.equal(result.success, false);
+    assert.match(result.errorMessage, /Invalid Google Feed item 151/);
+    assert.equal(calls.length, 0);
+    assert.equal(cleanups.length, 0);
+  });
+}
+
+test('XML stage preserves leading zeroes, separates SKUs with missing GTINs and handles Swedish sale prices', async t => {
+  const extra = ['00012', '00013'].map(sku =>
+    `<item><title>A &amp; B</title><g:gtin>-</g:gtin><g:brand>Brand</g:brand><g:mpn>${sku}</g:mpn>
+      <g:id>0000001</g:id><g:price>1,599.00 SEK</g:price><g:sale_price>1 299,50 SEK</g:sale_price>
+      <g:cost_of_goods_sold>412,25 SEK</g:cost_of_goods_sold></item>`).join('') +
+    '<item><title>Other</title><g:gtin><![CDATA[0030123456789]]></g:gtin><g:price>49.95 SEK</g:price></item>';
+  const { calls, result } = await run(t, { size: 0, matched: 3, extra });
+  assert.equal(result.success, true);
+  assert.equal(calls[0].length, 3);
+  assert.equal(calls[0][0].name, 'A & B');
+  assert.equal(calls[0][0].raw_data['g:id'], '0000001');
+  assert.equal(calls[0][0].our_retail_price, 1299.5);
+  assert.equal(calls[0][0].our_wholesale_price, 412.25);
+  assert.equal(calls[0][0].currency_code, 'SEK');
+  assert.equal(calls[0][0].sku, '00012');
+  assert.equal(calls[0][0].ean, null);
+  assert.equal(calls[0][1].sku, '00013');
+  assert.equal(calls[0][2].ean, '0030123456789');
 });
