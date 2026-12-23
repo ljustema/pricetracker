@@ -4,18 +4,19 @@ const fs = require('node:fs');
 const vm = require('node:vm');
 const ts = require('typescript');
 
-function loadRoute(rows = [], error = null) {
+function loadRoute(rows = [], error = null, morning = null) {
   const calls = [];
   const client = { rpc: async (name, params) => {
     calls.push({ name, params });
     if (name === 'validate_api_key') return { data: [{ is_valid: true, user_id: 'owner' }] };
+    if (name === 'price_matching_morning_status') return { data: morning };
     if (name === 'get_fresh_price_matching_export') {
       return error ? { error } : { data: rows.slice(params.p_offset, params.p_offset + params.p_limit) };
     }
     return { data: null };
   }};
   class NextResponse extends Response {
-    static json(value, options) { return new Response(JSON.stringify(value), { ...options, headers: { 'content-type': 'application/json' } }); }
+    static json(value, options) { return new Response(JSON.stringify(value), { ...options, headers: { ...options?.headers, 'content-type': 'application/json' } }); }
   }
   const source = fs.readFileSync('src/app/api/external/price-matching-csv/route.ts', 'utf8');
   const compiled = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }).outputText;
@@ -91,4 +92,43 @@ test('a concurrent reorder producing duplicate product IDs fails without sending
   const response = await route.get(request('?mode=coverage'));
   assert.equal(response.status, 503);
   assert.equal((await response.json()).retryable, true);
+});
+
+const day = new Intl.DateTimeFormat('sv-SE', { timeZone: 'Europe/Stockholm' }).format(new Date());
+test('morning status uses the key owner and never downloads product data', async () => {
+  const state = { ready: false, day, reason: 'scraping' };
+  const route = loadRoute([product], null, state);
+  const response = await route.get(request('?morning=status&user_id=someone'));
+  assert.equal(response.status, 200);
+  assert.deepEqual(await response.json(), state);
+  assert.equal(response.headers.get('cache-control'), 'private, no-store');
+  assert.equal(route.calls.at(-1).name, 'price_matching_morning_status');
+  assert.equal(route.calls.at(-1).params.p_user_id, 'owner');
+  assert.equal((await route.get(request('?morning=status', false))).status, 401);
+});
+test('scheduled downloads fail closed while waiting or when status is missing or stale', async () => {
+  for (const state of [null, { ready: false, day }, { ready: true, day: '2000-01-01' }, { ready: 'true', day }]) {
+    const route = loadRoute([product], null, state);
+    const response = await route.get(request('?morning=required'));
+    assert.equal(response.status, 503);
+    assert.equal(route.calls.some(c => c.name === 'get_fresh_price_matching_export'), false);
+  }
+  assert.equal((await loadRoute().get(request('?morning=skip'))).status, 400);
+});
+test('only approved nonempty morning exports carry the shop date', async () => {
+  const route = loadRoute([product], null, { ready: true, day });
+  const result = await route.get(request('?mode=coverage&morning=required'));
+  assert.equal(result.status, 200);
+  assert.equal(result.headers.get('x-price-matching-day'), day);
+  assert.equal(result.headers.get('x-total-rows'), '1');
+  assert.equal((await route.get(request())).headers.get('x-price-matching-day'), null);
+  const empty = loadRoute([], null, { ready: true, day });
+  assert.equal((await empty.get(request('?morning=required'))).status, 503);
+});
+test('line breaks in a title cannot create additional physical CSV rows', async () => {
+  const route = loadRoute([{ ...product, product_name: 'Desk\r\nLamp' }], null, { ready: true, day });
+  const result = await route.get(request('?mode=coverage&morning=required'));
+  const csv = await result.text();
+  assert.equal(csv.split('\n').length, 2);
+  assert.match(csv, /"Desk Lamp"/);
 });

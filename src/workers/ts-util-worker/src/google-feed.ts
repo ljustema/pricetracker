@@ -2,20 +2,54 @@ import { XMLParser, XMLValidator } from 'fast-xml-parser';
 
 type XmlItem = Record<string, unknown>;
 
-// Keep credentials in feed query strings out of previews, logs and run errors.
-export async function fetchGoogleFeed(url: string): Promise<string> {
+function isLjustemaGoogleFeed(url: string): boolean {
+  if (!URL.canParse(url)) return false;
+  const source = new URL(url);
+  return ['https:', 'http:'].includes(source.protocol)
+    && ['ljustema.se', 'www.ljustema.se'].includes(source.hostname)
+    && /^\/gmerchantcenter[a-f0-9]{32}\.sv\.se\.SEK\.shop1\.xml$/.test(source.pathname);
+}
+
+// Compare the local calendar day and hour separately. The UTC offset can
+// change between midnight and the 04:00 Stockholm generation on DST Sundays.
+function isTodaysLjustemaFeed(lastModified: string | null, now: number): boolean {
+  if (!lastModified) return false;
+  const modified = Date.parse(lastModified);
+  if (!Number.isFinite(modified) || modified > now || new Date(modified).toUTCString() !== lastModified) {
+    return false;
+  }
+  const timeZone = 'Europe/Stockholm';
+  const date = new Intl.DateTimeFormat('sv-SE', { timeZone });
+  const hour = new Intl.DateTimeFormat('sv-SE', { timeZone, hour: '2-digit', hourCycle: 'h23' });
+  return date.format(modified) === date.format(now) && Number(hour.format(modified)) >= 4;
+}
+
+// Previews and credentials checks may inspect an older file. Only a full
+// sync replaces the catalog and must prove today's generation before staging.
+export async function fetchGoogleFeed(url: string, { fullSync = false } = {}): Promise<string> {
+  const checkDate = fullSync && isLjustemaGoogleFeed(url);
+  let response: Response;
   try {
-    const response = await fetch(url, {
+    response = await fetch(url, {
       signal: AbortSignal.timeout(120_000),
       headers: {
         'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/112.0.0.0 Safari/537.36',
       },
     });
-    if (!response.ok) throw new Error(`HTTP ${response.status}`);
-    return await response.text();
   } catch (error) {
-    const message = error instanceof Error ? error.message : 'Unknown error';
-    throw new Error(`Failed to fetch XML feed: ${url ? message.split(url).join('[feed URL]') : message}`);
+    // Network errors may echo a credential-bearing URL, including after a redirect.
+    throw new Error(error instanceof Error && error.name === 'TimeoutError'
+      ? 'Failed to fetch XML feed: timeout' : 'Failed to fetch XML feed: connection error');
+  }
+  if (!response.ok) throw new Error(`Failed to fetch XML feed: HTTP ${response.status}`);
+  if (checkDate && !isTodaysLjustemaFeed(response.headers.get('last-modified'), Date.now())) {
+    await response.body?.cancel().catch(() => {});
+    throw new Error('Ljustema Google Feed requires a valid Last-Modified from today, 04:00 Europe/Stockholm or later, and not in the future');
+  }
+  try {
+    return await response.text();
+  } catch {
+    throw new Error('Failed to read XML feed');
   }
 }
 

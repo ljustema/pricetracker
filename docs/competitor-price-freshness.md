@@ -136,3 +136,25 @@ functions and stored scripts. Apply the three 20261223 migrations in order,
 deploy the web app and workers, then update the three scripts listed in
 `scrapers/README.md`. Verify coverage against a direct count of eligible
 distinct products and compare stored script text with the committed sources.
+
+## Ljustema morning processing
+
+FastCron calls the shop every 15 minutes from 07.00 through 10.45 Europe/Stockholm.
+The shop checks the authenticated CSV route with `morning=status` before queuing a job.
+The status is scoped to the validated key owner. The scheduled download uses
+`morning=required`, which checks the status again and returns a complete CSV with
+`X-Price-Matching-Day` or a retryable error. Manual CSV calls remain available.
+
+The `price_matching_morning_status` service-role RPC checks today's latest full
+Google import, its product timestamps and absence of pending staging records.
+All active daily competitors must have completed a non-test run with actual new
+observations since 02.00 UTC. The hourly source needs a recent completed run,
+including its own completed check report for a valid zero-change run. The separate
+supplier and materialized-view refresh schedules do not decide readiness.
+The CSV retains the 72-hour limit on individual price observations.
+
+Full syncs from Ljustema's Swedish shop 1 Merchant XML also verify Last-Modified
+against the 04.00 local generation. A missing or stale header stops the import.
+The catalog sync starts at 05.00 UTC. The second Google export at 11.00 local
+and Meta at 11.10 are for the advertising platforms, both scheduled at noon.
+Check the late file health alerts and verify the external import history separately.

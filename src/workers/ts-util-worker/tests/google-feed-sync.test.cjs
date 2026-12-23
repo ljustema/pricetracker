@@ -1,6 +1,9 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { IntegrationSyncService } = require('../dist/integration-sync-service');
+const { fetchGoogleFeed } = require('../dist/google-feed');
+
+const ljustema = `https://www.ljustema.se/gmerchantcenter${'a'.repeat(32)}.sv.se.SEK.shop1.xml?key=private`;
 
 const timeout = { code: '57014', message: 'canceling statement due to statement timeout' };
 const gateway = { code: '504', message: 'Gateway timeout' };
@@ -8,18 +11,18 @@ const startedAt = '2026-12-21T09:00:00.123456+00:00';
 const item = id => `<item><title>Product ${id}</title><g:gtin>${id}</g:gtin><g:price>42 SEK</g:price></item>`;
 
 async function run(t, { size = 100, extra = '', inserts = [], cleanup = [], missing = 0, rejected = 0, fetchError = false,
-  matched = size - rejected, products = [], statsError = null, previous, previousError = null, currency = 'SEK' } = {}) {
+  matched = size - rejected, products = [], statsError = null, previous, previousError = null, currency = 'SEK',
+  url = 'https://shop.invalid/feed?key=private', lastModified, currentTime = Date.now() } = {}) {
   const calls = [], updates = [], commits = new Set(), cleanups = [], deletes = [], productQueries = [];
-  let now = Date.now();
+  let now = currentTime;
   t.mock.method(Date, 'now', () => now);
   t.mock.method(global, 'setTimeout', fn => queueMicrotask(fn));
   t.mock.method(console, 'log', () => {});
-  const url = 'https://shop.invalid/feed?key=private';
   const items = Array.from({ length: size }, (_, i) => item(i + 1000)).join('') + extra;
   t.mock.method(global, 'fetch', async input => {
     assert.equal(input, url);
     if (fetchError) throw new Error(`Cannot fetch ${url}`);
-    return { ok: true, text: async () => `<rss><channel>${items}</channel></rss>` };
+    return { ok: true, headers: new Headers(lastModified ? { 'Last-Modified': lastModified } : {}), text: async () => `<rss><channel>${items}</channel></rss>` };
   });
   const db = {
     from(table) {
@@ -292,4 +295,59 @@ test('XML stage preserves leading zeroes, separates SKUs with missing GTINs and 
   assert.equal(calls[0][0].ean, null);
   assert.equal(calls[0][1].sku, '00013');
   assert.equal(calls[0][2].ean, '0030123456789');
+});
+
+test('Ljustema full import accepts the current winter XML before staging', async t => {
+  const { result, calls } = await run(t, { url: ljustema, currentTime: Date.parse('2026-12-23T05:00:29Z'),
+    lastModified: 'Wed, 23 Dec 2026 03:04:49 GMT' });
+  assert.equal(result.success, true);
+  assert.equal(calls.length, 1);
+});
+
+for (const lastModified of [null, 'invalid', 'Tue, 22 Dec 2026 22:59:59 GMT',
+  'Wed, 23 Dec 2026 02:59:59 GMT', 'Wed, 23 Dec 2026 05:00:30 GMT']) {
+  test(`Ljustema full import stops before any staging for Last-Modified ${lastModified}`, async t => {
+    const { result, calls, cleanups } = await run(t, { url: ljustema,
+      currentTime: Date.parse('2026-12-23T05:00:29Z'), lastModified });
+    assert.equal(result.success, false);
+    assert.match(result.errorMessage, /Last-Modified/);
+    assert.equal(calls.length, 0);
+    assert.equal(cleanups.length, 0);
+  });
+}
+
+test('Stockholm 04:00 is inclusive in winter, summer and on both clock-change days', async t => {
+  let now, modified;
+  t.mock.method(Date, 'now', () => now);
+  t.mock.method(global, 'fetch', async () => new Response('body', {
+    headers: { 'Last-Modified': new Date(modified).toUTCString() },
+  }));
+  for (const boundary of ['2026-12-23T03:00:00Z', '2026-07-14T02:00:00Z',
+    '2026-03-29T02:00:00Z', '2026-10-25T03:00:00Z']) {
+    modified = Date.parse(boundary);
+    now = modified + 3600000;
+    assert.equal(await fetchGoogleFeed(ljustema, { fullSync: true }), 'body');
+    modified -= 1000;
+    await assert.rejects(fetchGoogleFeed(ljustema, { fullSync: true }), /Last-Modified/);
+  }
+  now = Date.parse('2026-12-23T23:01:00Z'); // Already the next day in Sweden.
+  modified = now - 120000;
+  await assert.rejects(fetchGoogleFeed(ljustema, { fullSync: true }), /Last-Modified/);
+});
+
+test('preview, other shops and other feeds do not require Last-Modified', async t => {
+  t.mock.method(global, 'fetch', async () => new Response('body'));
+  assert.equal(await fetchGoogleFeed(ljustema), 'body');
+  for (const url of [ljustema.replace('ljustema.se', 'ljustema.se.invalid'),
+    ljustema.replace('shop1.xml', 'shop2.xml'), ljustema.replace('gmerchantcenter', 'pinterest')]) {
+    assert.equal(await fetchGoogleFeed(url, { fullSync: true }), 'body');
+  }
+  await assert.rejects(fetchGoogleFeed(ljustema.replace('www.', ''), { fullSync: true }), /Last-Modified/);
+});
+
+test('a failed response body does not echo the feed or redirected address', async t => {
+  t.mock.method(global, 'fetch', async () => ({
+    ok: true, text: async () => { throw new Error('Failure ' + ljustema + ' https://redirect.invalid/private'); },
+  }));
+  await assert.rejects(fetchGoogleFeed(ljustema), { message: 'Failed to read XML feed' });
 });

@@ -45,7 +45,7 @@ function parseExportMode(rawMode: string | null): ExportMode {
 }
 
 function csvText(value: string | null | undefined) {
-  return '"' + String(value ?? '').replace(/"/g, '""') + '"';
+  return '"' + String(value ?? '').replace(/[\r\n]+/g, ' ').replace(/"/g, '""') + '"';
 }
 
 /**
@@ -95,6 +95,30 @@ export async function GET(request: NextRequest) {
 
     // Parse query parameters for filtering
     const url = new URL(request.url);
+    // Only the scheduled Ljustema flow opts into the morning barrier.
+    // The owner always comes from the authenticated API key.
+    const morning = url.searchParams.get('morning');
+    const noStore = { 'Cache-Control': 'private, no-store' };
+    let approvedDay: string | null = null;
+    if (morning !== null) {
+      if (morning !== 'status' && morning !== 'required') {
+        return NextResponse.json({ error: 'Invalid morning mode' }, { status: 400, headers: noStore });
+      }
+      const { data: state, error } = await supabase.rpc('price_matching_morning_status', { p_user_id: userId });
+      const today = new Intl.DateTimeFormat('sv-SE', {
+        timeZone: 'Europe/Stockholm', year: 'numeric', month: '2-digit', day: '2-digit'
+      }).format(new Date());
+      if (error || !state || typeof state.ready !== 'boolean' || state.day !== today) {
+        return NextResponse.json({ error: 'Morning status unavailable', retryable: true }, { status: 503, headers: noStore });
+      }
+      if (morning === 'status') {
+        return NextResponse.json(state, { headers: noStore });
+      }
+      if (!state.ready) {
+        return NextResponse.json({ error: 'Morning jobs incomplete', retryable: true }, { status: 503, headers: noStore });
+      }
+      approvedDay = today;
+    }
     const competitorId = url.searchParams.get('competitor_id');
     const brandFilter = url.searchParams.get('brand_filter');
     const limit = parseExportLimit(url.searchParams.get('limit'));
@@ -193,6 +217,10 @@ export async function GET(request: NextRequest) {
       currentOffset += batchProducts.length;
     }
 
+    if (approvedDay && (!allProducts.length || allProducts.length >= MAX_EXPORT_ROWS)) {
+      return NextResponse.json({ error: 'Invalid morning export size', retryable: true }, { status: 503, headers: noStore });
+    }
+
     // Convert to CSV
     const headers = [
       'Product Name',
@@ -233,6 +261,7 @@ export async function GET(request: NextRequest) {
     responseHeaders.set('Access-Control-Allow-Origin', '*');
     responseHeaders.set('Access-Control-Allow-Methods', 'GET');
     responseHeaders.set('Access-Control-Allow-Headers', 'Authorization, Content-Type');
+    if (approvedDay) responseHeaders.set('X-Price-Matching-Day', approvedDay);
     responseHeaders.set('X-Total-Rows', allProducts.length.toString());
     responseHeaders.set('X-Export-Limit', limit.toString());
     responseHeaders.set('X-Export-Mode', mode);

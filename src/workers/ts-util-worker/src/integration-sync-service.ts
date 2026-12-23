@@ -500,7 +500,7 @@ export class IntegrationSyncService {
     this.log('info', 'FEED_FETCH', 'Fetching Google Feed XML');
 
     try {
-      const xmlContent = await fetchGoogleFeed(integration.api_url);
+      const xmlContent = await fetchGoogleFeed(integration.api_url, { fullSync: true });
       this.log('info', 'FEED_PARSE', 'Parsing XML feed content');
       const settings = await this.supabase.from('user_settings').select('primary_currency')
         .eq('user_id', this.userId).maybeSingle();

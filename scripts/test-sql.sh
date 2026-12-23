@@ -30,3 +30,4 @@ run_sql_suite tests/sql/competitor-price-freshness.fixture.sql \
 run_sql_suite tests/sql/google-feed-finalize.test.sql
 run_sql_suite tests/sql/google-feed-matched-product.test.sql tests/sql/price-identity-export.test.sql
 run_sql_suite tests/sql/scraper-run-lifecycle.test.sql
+run_sql_suite tests/sql/morning.fixture.sql supabase/migrations/20261223122000_price_matching_morning_status.sql tests/sql/morning.test.sql
