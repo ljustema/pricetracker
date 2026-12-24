@@ -140,3 +140,22 @@ or collapse multiple listings into one verified offer. An empty index, exhausted
 detail list fails the job. The preview shares the real discovery path and
 limits product requests to 20. Discovery-only runs with no prices are allowed
 only for the existing verified Ljusbutik checkpoint case.
+
+## December 24, 2026
+
+Homeroom 1.0.1 uses the retailer's internal SKU only for deduplication.
+Products without an identifier accepted by public.is_valid_ean are counted
+and skipped before writing JSONL. The worker must still fail any short save.
+The API returns cumulative item offsets in pageupper. Check that the offset
+advances by the number of items on each page, including the final short page.
+Run `python3 -m unittest discover -s tests -p test_homeroom.py` offline.
+
+Bright123 1.2.0 reads the complete product sitemap in full runs. It sends
+one request at a time, spaces starts by at least 220 ms, and stops on a rate
+limit or other failed request. Incomplete runs exit with failure, so the
+morning store export omits the source even if the worker has saved observations.
+The first 20 live pages passed a preview. Full live coverage remains unconfirmed.
+Run `node --test tests/bright123-coverage.test.cjs` to check error handling.
+
+Both scripts are stored on the matching Supabase scraper records. Compare
+script checksums after publishing. Preserve job history and scheduling.

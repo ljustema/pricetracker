@@ -1,7 +1,7 @@
 /**
  * PriceTracker - Bright123 Product Scraper
  *
- * High-performance scraper for bright123.se using the Crawlee framework.
+ * Sequential scraper for bright123.se using a fixed in-memory Crawlee request list.
  * This scraper discovers product URLs through sitemaps and extracts product data.
  *
  * STOCK TRACKING UPDATE (2025-06-27):
@@ -74,12 +74,11 @@ const CONFIG = {
 
     // Performance settings
     PERFORMANCE: {
-      MAX_CONCURRENCY: 10, // Number of concurrent requests (increased for better performance)
-      BATCH_SIZE: 100, // Number of products to process before writing a batch
-      REQUEST_TIMEOUT: 60, // Timeout in seconds for each request
-      MAX_RETRIES: 3, // Maximum number of retries for failed requests
-      REQUEST_DELAY: 100, // Delay between requests in milliseconds
-      MAX_REQUESTS_PER_MINUTE: 1000, // Rate limiting (increased for better performance)
+      MAX_CONCURRENCY: 1,
+      BATCH_SIZE: 100,
+      REQUEST_TIMEOUT: 30, // Seconds, including reading the body
+      REQUEST_DELAY: 220, // Milliseconds between request starts, including discovery
+      RUN_LIMIT_MS: 105 * 60 * 1000, // Leave time for the worker to flush and report
     },
 
     // Filtering settings
@@ -107,16 +106,11 @@ const CONFIG = {
   // ------- DEPENDENCIES SECTION ------- //
   // ------------------------------------ //
 
-  import { CheerioCrawler, RequestQueue, log, ProxyConfiguration, Configuration } from 'crawlee';
-  import { XMLParser } from 'fast-xml-parser';
+  import { RequestList, Configuration } from 'crawlee';
+  import { XMLParser, XMLValidator } from 'fast-xml-parser';
+  import * as cheerio from 'cheerio';
   import yargs from 'yargs';
   import { hideBin } from 'yargs/helpers';
-  import fetch from 'node-fetch';
-  import * as path from 'path';
-  import * as os from 'os';
-  import * as fs from 'fs';
-// We'll use the global Buffer and process objects
-// TypeScript will recognize these in a Node.js environment
 
   // ------------------------------------ //
   // ------- INTERFACES SECTION --------- //
@@ -180,23 +174,6 @@ const CONFIG = {
     collection_strategy: 'api' | 'scraping';
   }
 
-  interface SitemapUrl {
-    loc: string;
-    lastmod?: string;
-    changefreq?: string;
-    priority?: string;
-    attributes?: {
-      _triton_ref?: string;
-      _triton_title?: string;
-      _xmlns_xsi?: string;
-      _xmlns_triton?: string;
-      _xmlns_xhtml?: string;
-      _xmlns?: string;
-      _xsi_schemaLocation?: string;
-      [key: string]: string | undefined;
-    };
-  }
-
   // ------------------------------------ //
   // --------- LOGGING SECTION ---------- //
   // ------------------------------------ //
@@ -226,10 +203,10 @@ const CONFIG = {
   function getMetadata(): ScriptMetadata {
     const metadata: ScriptMetadata = {
       name: "Bright123 Crawlee Scraper",
-      version: "1.1.1",
-      description: "High-performance scraper for bright123.se using Crawlee framework with optimized concurrency, batch processing, improved schema.org data extraction, dynamic sitemap discovery, and memory-only storage for better performance. Includes rate limiting optimizations to prevent HTTP/2 GOAWAY errors.",
+      version: "1.2.0",
+      description: "Checks the Bright123 product sitemap sequentially and stops on rate limits or incomplete requests.",
       target_url: CONFIG.SITE.BASE_URL,
-      required_libraries: ["crawlee", "fast-xml-parser", "node-fetch", "yargs"],
+      required_libraries: ["crawlee", "cheerio", "fast-xml-parser", "yargs"],
       batch_size: CONFIG.PERFORMANCE.BATCH_SIZE,
       max_concurrency: CONFIG.PERFORMANCE.MAX_CONCURRENCY,
       collection_strategy: "scraping"
@@ -264,282 +241,61 @@ const CONFIG = {
   // ----- URL DISCOVERY METHODS -------- //
   // ------------------------------------ //
 
-  /**
-   * Fetches product URLs from a sitemap
-   * Handles custom sitemap format with triton attributes
-   */
-  async function fetchSitemapUrls(sitemapUrl: string): Promise<string[]> {
-    try {
-      logProgress(`Fetching sitemap: ${sitemapUrl}`);
-
-      const response = await fetch(sitemapUrl, {
-        headers: {
-          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/112.0.0.0 Safari/537.36'
-        }
+  // One transport for the sitemap and details. A status such as 429 ends
+  // the run before any other URL is requested. Never retry or rotate sessions.
+  function createBrightReader() {
+    const { REQUEST_DELAY, REQUEST_TIMEOUT, RUN_LIMIT_MS } = CONFIG.PERFORMANCE;
+    const deadline = Date.now() + RUN_LIMIT_MS;
+    let nextStart = 0;
+    return async (url: string, accept: string): Promise<string> => {
+      if (nextStart >= deadline) throw new Error('Bright123 collection time limit reached');
+      const delay = nextStart - Date.now();
+      if (delay > 0) await new Promise(resolve => setTimeout(resolve, delay));
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) throw new Error('Bright123 collection time limit reached');
+      nextStart = Date.now() + REQUEST_DELAY;
+      const response = await fetch(url, {
+        signal: AbortSignal.timeout(Math.min(remaining, REQUEST_TIMEOUT * 1000)),
+        redirect: 'manual',
+        headers: { Accept: accept, 'User-Agent': 'PriceTracker/1.2' }
       });
-
-      if (!response.ok) {
-        throw new Error(`Failed to fetch sitemap: ${response.status} ${response.statusText}`);
+      if (response.status !== 200) {
+        const after = response.headers.get('retry-after');
+        await response.body?.cancel().catch(() => undefined);
+        throw new Error('Bright123 HTTP ' + response.status + (after ? ' (Retry-After: ' + after + ')' : ''));
       }
-
-      const xmlContent = await response.text();
-
-      // Parse XML with fast-xml-parser - configure to handle custom namespaces
-      const parser = new XMLParser({
-        ignoreAttributes: false,
-        attributeNamePrefix: '_',
-        attributesGroupName: 'attributes',
-        parseAttributeValue: true,
-        processEntities: false,
-        htmlEntities: false,
-      });
-
-      const result = parser.parse(xmlContent);
-
-      // Handle the custom sitemap format with triton attributes
-      const urlElements = result.urlset?.url || [];
-
-      // Extract URLs from the sitemap
-      const urls: string[] = [];
-
-      if (Array.isArray(urlElements)) {
-        for (const item of urlElements) {
-          // Check if the item has a loc property
-          if (typeof item === 'object' && item.loc) {
-            const url = item.loc;
-
-            // Log additional triton attributes if available for debugging
-            if (item.attributes &&
-                (item.attributes._triton_ref || item.attributes._triton_title)) {
-              logProgress(`Found product: ${item.attributes._triton_title || 'Unknown'}, Ref: ${item.attributes._triton_ref || 'Unknown'}`);
-            }
-
-            // Apply product URL filter if configured
-            if (!CONFIG.COLLECTION_STRATEGY.SCRAPING.URL_DISCOVERY.SITEMAP.PRODUCT_URL_FILTER ||
-                url.includes(CONFIG.COLLECTION_STRATEGY.SCRAPING.URL_DISCOVERY.SITEMAP.PRODUCT_URL_FILTER)) {
-              urls.push(url);
-            }
-          }
-        }
+      const text = await response.text();
+      if (!text.trim()) throw new Error('Bright123 returned an empty response');
+      if (/<title\b[^>]*>[^<]*(?:too many requests|just a moment|access denied|captcha|rate limit|forbidden)/i.test(text)) {
+        throw new Error('Bright123 returned an access block page');
       }
-
-      logProgress(`Found ${urls.length} product URLs in sitemap`);
-      return urls;
-    } catch (error) {
-      logError(`Error fetching sitemap ${sitemapUrl}`, error);
-      return [];
-    }
+      return text;
+    };
   }
 
-  /**
-   * Fallback method to extract product URLs from category pages
-   */
-  async function fetchProductUrlsFromCategories(): Promise<string[]> {
-    const BASE_URL = CONFIG.SITE.BASE_URL;
-    const categoryPaths = [
-      "/sv/produkter",
-      "/sv/produkter/elektronik",
-      "/sv/produkter/hem-tradgard",
-      "/sv/produkter/sport-fritid",
-      "/sv/produkter/bygg-verktyg"
-    ];
-
-    let allProductUrls: string[] = [];
-
-    for (const categoryPath of categoryPaths) {
-      try {
-        const categoryUrl = `${BASE_URL}${categoryPath}`;
-        logProgress(`Checking category: ${categoryUrl}`);
-
-        const response = await fetch(categoryUrl, {
-          headers: {
-            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/112.0.0.0 Safari/537.36'
-          }
-        });
-
-        if (!response.ok) {
-          logError(`Failed to fetch category page: ${response.status} ${response.statusText}`);
-          continue;
-        }
-
-        const htmlContent = await response.text();
-
-        // Simple regex to find product links
-        const productLinkPattern = /href=['"]([^'"]*(?:articles|artikel|product)[^'"]*)['"]/gi;
-        let match: RegExpExecArray | null;
-        const categoryProductUrls: string[] = [];
-
-        while ((match = productLinkPattern.exec(htmlContent)) !== null) {
-          let url = match[1];
-
-          // Normalize URLs
-          if (url.startsWith('/')) {
-            url = `${BASE_URL}${url}`;
-          } else if (!url.startsWith('http://') && !url.startsWith('https://')) {
-            url = `${BASE_URL}/${url}`;
-          }
-
-          categoryProductUrls.push(url);
-        }
-
-        logProgress(`Found ${categoryProductUrls.length} products in category ${categoryPath}`);
-        allProductUrls.push(...categoryProductUrls);
-
-      } catch (error) {
-        logError(`Error fetching product URLs from category ${categoryPath}`, error);
-      }
-    }
-
-    // Remove duplicates
-    return [...new Set(allProductUrls)];
-  }
-
-  /**
-   * Discovers product URLs based on the configured discovery method
-   * Optimized version using Crawlee's RequestQueue for better performance
-   */
-  async function discoverProductUrls(isTestRun: boolean): Promise<string[]> {
-    logProgress('Starting optimized product URL discovery with Crawlee', 1);
-
-    // Calculate optimal concurrency based on system resources
-    const optimalConcurrency = Math.min(
-      Math.max(2, os.cpus().length * 2), // 2 concurrent requests per CPU core, minimum 2
-      CONFIG.PERFORMANCE.MAX_CONCURRENCY // But never exceed the configured maximum
-    );
-
-    logProgress(`Using dynamic concurrency: ${optimalConcurrency} concurrent requests for sitemap processing`, 1);
-
-    // Initialize a request queue for URL discovery
-    const requestQueue = await RequestQueue.open();
-
-    // Store all discovered product URLs
-    const allProductUrls: string[] = [];
-
-    // Add the sitemap index to the queue
-    if (isTestRun) {
-      // For test runs, just use the sitemap directly
-      await requestQueue.addRequest({
-        url: CONFIG.COLLECTION_STRATEGY.SCRAPING.URL_DISCOVERY.SITEMAP.INDEX_URL,
-        userData: {
-          label: 'PRODUCT_SITEMAP'
-        }
-      });
-    } else {
-      // For full runs, start with the sitemap index
-      await requestQueue.addRequest({
-        url: CONFIG.COLLECTION_STRATEGY.SCRAPING.URL_DISCOVERY.SITEMAP.INDEX_URL,
-        userData: {
-          label: 'PRODUCT_SITEMAP'
-        }
-      });
-    }
-
-    // Create a crawler for URL discovery
-    const crawler = new CheerioCrawler({
-      requestQueue,
-      maxConcurrency: optimalConcurrency,
-      requestHandlerTimeoutSecs: CONFIG.PERFORMANCE.REQUEST_TIMEOUT,
-      maxRequestRetries: CONFIG.PERFORMANCE.MAX_RETRIES,
-
-      // Use session pool for better rate limiting
-      useSessionPool: true,
-      sessionPoolOptions: {
-        maxPoolSize: 20,
-        sessionOptions: {
-          maxUsageCount: 50,
-        },
-      },
-
-      // Implement rate limiting
-      maxRequestsPerMinute: CONFIG.PERFORMANCE.MAX_REQUESTS_PER_MINUTE,
-
-      // Main request handler
-      requestHandler: async ({ request, $, log }) => {
-        const { url } = request;
-        const { label } = request.userData;
-
-        // Handle product sitemap
-        if (label === 'PRODUCT_SITEMAP') {
-          log.info(`Processing product sitemap: ${url}`);
-
-          try {
-            // Parse XML with fast-xml-parser
-            const xmlContent = $.html();
-            const parser = new XMLParser({
-              ignoreAttributes: false,
-              attributeNamePrefix: '_',
-              attributesGroupName: 'attributes',
-              parseAttributeValue: true,
-              processEntities: false,
-              htmlEntities: false,
-            });
-
-            const result = parser.parse(xmlContent);
-            const urlElements = result.urlset?.url || [];
-
-            // Extract URLs from the sitemap
-            const productUrls = Array.isArray(urlElements)
-              ? urlElements
-                  .map((item: any) => {
-                    return typeof item === 'object' && item.loc ? item.loc : '';
-                  })
-                  .filter(url => url.includes(CONFIG.COLLECTION_STRATEGY.SCRAPING.URL_DISCOVERY.SITEMAP.PRODUCT_URL_FILTER))
-              : [];
-
-            // Add all product URLs to our collection
-            allProductUrls.push(...productUrls);
-
-            logProgress(`Found ${productUrls.length} product URLs in sitemap ${url}`, 1);
-            logProgress(`Total unique product URLs collected: ${allProductUrls.length}`, 1);
-
-            // For test runs, check if we have enough products
-            if (isTestRun && allProductUrls.length >= 50) {
-              logProgress(`Test run - found more than 50 products, stopping URL discovery`, 1);
-              await crawler.autoscaledPool?.abort();
-            }
-          } catch (error) {
-            logError(`Error parsing product sitemap ${url}: ${error}`, error);
-
-            // If sitemap approach fails, try category pages as fallback
-            if (allProductUrls.length === 0) {
-              logProgress('Sitemap approach did not yield results, trying category pages', 1);
-              const categoryUrls = await fetchProductUrlsFromCategories();
-              allProductUrls.push(...categoryUrls);
-              logProgress(`Found ${categoryUrls.length} product URLs from categories`, 1);
-            }
-          }
-        }
-      },
-
-      // Handle failed requests
-      failedRequestHandler: async ({ request, error }) => {
-        logError(`Request ${request.url} failed: ${error instanceof Error ? error.message : String(error)}`);
-
-        // If sitemap approach fails, try category pages as fallback
-        if (allProductUrls.length === 0) {
-          logProgress('Sitemap request failed, trying category pages as fallback', 1);
-          const categoryUrls = await fetchProductUrlsFromCategories();
-          allProductUrls.push(...categoryUrls);
-          logProgress(`Found ${categoryUrls.length} product URLs from categories`, 1);
-        }
-      }
+  // Validate raw XML before parsing. A truncated sitemap must not turn into
+  // an apparently complete short list via a tolerant HTML parser.
+  function readBrightSitemap(xml: string): string[] {
+    if (XMLValidator.validate(xml) !== true) throw new Error('Invalid or incomplete Bright123 sitemap XML');
+    const parser = new XMLParser({
+      ignoreAttributes: true, removeNSPrefix: true, processEntities: false, parseTagValue: false
     });
-
-    // Run the crawler
-    await crawler.run();
-
-    logProgress(`URL discovery complete. Found ${allProductUrls.length} unique product URLs`, 1);
-
-    // Remove duplicates
-    const uniqueUrls = [...new Set(allProductUrls)];
-
-    // For test runs, limit the number of URLs
-    if (isTestRun && uniqueUrls.length > CONFIG.TEST_SETTINGS.TEST_MODE_LIMIT) {
-      logProgress(`Test run - limiting to ${CONFIG.TEST_SETTINGS.TEST_MODE_LIMIT} products out of ${uniqueUrls.length}`, 1);
-      return uniqueUrls.slice(0, CONFIG.TEST_SETTINGS.TEST_MODE_LIMIT);
+    const entries = parser.parse(xml).urlset?.url;
+    const urls = new Set<string>();
+    for (const entry of Array.isArray(entries) ? entries : [entries]) {
+      if (typeof entry?.loc !== 'string' || !entry.loc.trim()) {
+        throw new Error('Bright123 sitemap contains a missing or invalid location');
+      }
+      const url = new URL(entry.loc.trim().replace(/&amp;/g, '&'));
+      if (![CONFIG.SITE.BASE_URL, 'https://bright123.se'].includes(url.origin) ||
+          url.username || url.password || !url.pathname.includes(CONFIG.COLLECTION_STRATEGY.SCRAPING.URL_DISCOVERY.SITEMAP.PRODUCT_URL_FILTER)) {
+        throw new Error('Unexpected Bright123 product location');
+      }
+      url.hash = '';
+      urls.add(url.href);
     }
-
-    return uniqueUrls;
+    if (!urls.size) throw new Error('Bright123 discovery returned no product URLs');
+    return [...urls];
   }
 
   // ------------------------------------ //
@@ -715,11 +471,6 @@ const CONFIG = {
         stockData.raw_data = rawStockInfo;
       }
 
-      // Log what we found for debugging
-      if (stockData.status !== null) {
-        logProgress(`Extracted stock data for ${url}: status="${stockData.status}"`);
-      }
-
       return stockData;
     } catch (error) {
       logError(`Error extracting stock data from ${url}`, error);
@@ -844,8 +595,6 @@ const CONFIG = {
         productData.stock_status = stockData.status;
         productData.availability_date = stockData.availability_date;
         productData.raw_stock_data = stockData.raw_data;
-
-        logProgress(`Extracted stock data for ${url}: status="${stockData.status}"`);
       }
 
       // If no name or price found, extraction failed
@@ -973,127 +722,51 @@ function productPassesFilters(product: ScrapedProductData, context: ScriptContex
 
     logProgress(`Context: isTestRun=${isTestRun}, isValidation=${isValidation}, filterByActiveBrands=${filterByActiveBrands}`, 1);
 
+    const read = createBrightReader();
+    const summary = { discovered: 0, planned: 0, handled: 0, accepted: 0, filtered: 0, invalidProduct: 0 };
     try {
-      // Collect product URLs via scraping
-      logProgress('Starting product URL collection via scraping', 1);
-      let productUrls = await discoverProductUrls(isTestRun || isValidation);
+      const xml = await read(CONFIG.COLLECTION_STRATEGY.SCRAPING.URL_DISCOVERY.SITEMAP.INDEX_URL, 'application/xml,text/xml');
+      const urls = readBrightSitemap(xml);
+      summary.discovered = urls.length;
+      const limit = isValidation ? CONFIG.TEST_SETTINGS.VALIDATION_MODE_LIMIT
+        : isTestRun ? CONFIG.TEST_SETTINGS.TEST_MODE_LIMIT : urls.length;
+      const planned = urls.slice(0, limit);
+      summary.planned = planned.length;
+      logProgress('Found ' + urls.length + ' unique URLs, checking ' + planned.length + ' products', 1);
 
-      // Limit URLs for test/validation runs
-      if (isValidation) {
-        productUrls = productUrls.slice(0, CONFIG.TEST_SETTINGS.VALIDATION_MODE_LIMIT);
-        logProgress(`Validation run - processing ${CONFIG.TEST_SETTINGS.VALIDATION_MODE_LIMIT} products`);
-      } else if (isTestRun) {
-        productUrls = productUrls.slice(0, CONFIG.TEST_SETTINGS.TEST_MODE_LIMIT);
-        logProgress(`Test run - processing ${CONFIG.TEST_SETTINGS.TEST_MODE_LIMIT} products`);
-      }
-
-      // Abort if no URLs found
-      if (productUrls.length === 0) {
-        throw new Error('Bright123 discovery returned no product URLs');
-      }
-
-      // PHASE 2: Extract product data using optimized Crawlee implementation
-      logProgress(`Phase 2: Starting optimized product data extraction for ${productUrls.length} URLs`, 2);
-
-      // Calculate optimal concurrency based on system resources
-      const optimalConcurrency = Math.min(
-        Math.max(2, os.cpus().length * 2), // 2 concurrent requests per CPU core, minimum 2
-        CONFIG.PERFORMANCE.MAX_CONCURRENCY // But never exceed the configured maximum
-      );
-
-      logProgress(`Using dynamic concurrency: ${optimalConcurrency} concurrent requests for product extraction`, 2);
-
-      // Initialize a request queue for product extraction
-      const requestQueue = await RequestQueue.open();
-
-      // Track progress
-      let processedCount = 0;
-      let emittedCount = 0;
-      const totalUrls = productUrls.length;
-
-      // Add all product URLs to the queue
-      for (const url of productUrls) {
-        await requestQueue.addRequest({
-          url,
-          userData: { label: 'PRODUCT' }
-        });
-      }
-
-      // Set up progress reporting
-      const progressInterval = setInterval(() => {
-        logProgress(`Phase 2: Processing products: ${processedCount}/${totalUrls} (${emittedCount} prices)`, 2);
-      }, 5000);
-
-      // Configure crawler for product page scraping with optimized settings
-      const crawler = new CheerioCrawler({
-        requestQueue,
-        maxConcurrency: optimalConcurrency,
-        requestHandlerTimeoutSecs: CONFIG.PERFORMANCE.REQUEST_TIMEOUT,
-        maxRequestRetries: CONFIG.PERFORMANCE.MAX_RETRIES,
-
-        // Use session pool for better rate limiting
-        useSessionPool: true,
-        sessionPoolOptions: {
-          maxPoolSize: 20,
-          sessionOptions: {
-            maxUsageCount: 50,
-          },
-        },
-
-        // Implement rate limiting
-        maxRequestsPerMinute: CONFIG.PERFORMANCE.MAX_REQUESTS_PER_MINUTE,
-
-        // Optimize memory usage
-        additionalMimeTypes: ['application/ld+json'],
-
-        // Main request handler
-        requestHandler: async ({ request, $, log }) => {
-          const { url } = request;
-
-          log.info(`Processing product page: ${url}`);
-
-          try {
-            // Extract product data
-            const productData = await extractProductData($, url);
-
-            if (productData && productPassesFilters(productData, context)) {
-              // The worker batches database inserts. Emit promptly so its
-              // receipt timestamp reflects when this price was observed.
-              console.log(JSON.stringify(productData));
-              emittedCount++;
-            } else if (!productData) {
-              log.info(`Failed to extract product data from ${url}`);
-            }
-            processedCount++;
-            if (processedCount % 10 === 0) {
-              logProgress(`Processed ${processedCount}/${totalUrls} products`, 2);
-            }
-          } catch (error) {
-            logError(`Error processing product ${url}`, error);
-          }
-        },
-
-        // Handle failed requests
-        failedRequestHandler: async ({ request, error }) => {
-          logError(`Request ${request.url} failed: ${error instanceof Error ? error.message : String(error)}`);
-
-          // Increment processed count to maintain accurate progress reporting
-          processedCount++;
+      // A static list needs no background producers, sessions or retry queue.
+      const list = await RequestList.open(null, planned.map(url => ({ url, uniqueKey: url })));
+      let lastProgress = Date.now();
+      for (;;) {
+        const request = await list.fetchNextRequest();
+        if (!request) break;
+        const html = await read(request.url, 'text/html');
+        const product = await extractProductData(cheerio.load(html), request.url);
+        if (!product) {
+          summary.invalidProduct++;
+        } else if (productPassesFilters(product, context)) {
+          // The worker saves prior observations even if a later request fails.
+          console.log(JSON.stringify(product));
+          summary.accepted++;
+        } else {
+          summary.filtered++;
         }
-      });
-
-      try {
-        // Start the crawler
-        await crawler.run();
-      } finally {
-        // Clear the progress interval
-        clearInterval(progressInterval);
+        await list.markRequestHandled(request);
+        summary.handled++;
+        if (summary.handled % 50 === 0 || summary.handled === summary.planned || Date.now() - lastProgress >= 30000) {
+          lastProgress = Date.now();
+          logProgress('Processed ' + summary.handled + '/' + summary.planned + ' products', 2);
+        }
       }
-
-      logProgress(`Crawler finished. Processed ${processedCount} pages and emitted ${emittedCount} prices.`, 2);
+      if (summary.handled !== summary.planned || summary.invalidProduct || !summary.accepted) {
+        throw new Error('Unprocessed pages, unreadable products or no valid prices');
+      }
     } catch (error) {
-      logError("Error in web scraping", error);
-      throw error;
+      const reason = error instanceof Error ? error.message : String(error);
+      throw new Error('Bright123 incomplete: ' + summary.handled + '/' + summary.planned +
+        ' pages, ' + summary.accepted + ' prices. ' + reason);
+    } finally {
+      logProgress('Collection summary: ' + JSON.stringify(summary), 2);
     }
   }
 
@@ -1152,7 +825,7 @@ function productPassesFilters(product: ScrapedProductData, context: ScriptContex
         if (e instanceof SyntaxError) {
           logError('Failed to parse context JSON', e);
         } else {
-          logError('Unhandled error during scrape execution', e);
+          logError(e instanceof Error ? e.message : 'Unhandled error during scrape execution', e);
         }
         throw e; // Let the outer catch handle this
       }

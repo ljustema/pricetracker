@@ -29,7 +29,7 @@ run_sql_suite tests/sql/competitor-price-freshness.fixture.sql \
   tests/sql/competitor-catalog.test.sql tests/sql/own-import-matching.test.sql tests/sql/google-feed-package.test.sql
 run_sql_suite tests/sql/google-feed-finalize.test.sql
 run_sql_suite tests/sql/google-feed-matched-product.test.sql tests/sql/price-identity-export.test.sql \
-  tests/sql/competitor-identifier-conflicts.test.sql
+  tests/sql/competitor-identifier-conflicts.test.sql tests/sql/verified-zero-sku.test.sql
 run_sql_suite tests/sql/scraper-run-lifecycle.test.sql
 run_sql_suite tests/sql/morning.fixture.sql supabase/migrations/20261223122000_price_matching_morning_status.sql tests/sql/morning.test.sql \
   tests/sql/partial-morning.fixture.sql supabase/migrations/20261223130000_partial_morning_export.sql \

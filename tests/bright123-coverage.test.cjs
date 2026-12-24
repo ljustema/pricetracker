@@ -1,0 +1,112 @@
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const vm = require('node:vm');
+const ts = require('typescript');
+const { Configuration } = require('crawlee');
+
+// Exercise the CLI, real request list and selectors with offline HTTP and a virtual clock.
+const file = 'scrapers/bright123.ts';
+const compiled = ts.transpileModule(fs.readFileSync(file, 'utf8'), {
+  compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, esModuleInterop: true }
+}).outputText;
+const site = 'https://www.bright123.se';
+const url = i => site + '/sv/articles/' + i + '/taklampa';
+const entries = urls => '<urlset xmlns:triton="urn:triton">' + urls.map((u, i) =>
+  '<url triton:ref="' + i + '"><loc>' + u + '</loc></url>').join('') + '</urlset>';
+const sitemap = n => entries(Array.from({ length: n }, (_, i) => url(i)));
+const product = '<h1><span itemprop="name">Taklampa</span><span class="trademark"><a>Eglo</a></span></h1>' +
+  '<div class="priceContainer"><span class="price"><span itemprop="price">1 299,50 kr</span></span></div>' +
+  '<table class="attributes"><tr><td>EAN-kod</td><td>7330566402486</td></tr></table>';
+
+function run(responses, context = {}) {
+  const calls = [], products = [], logs = [];
+  let now = 0;
+  const argv = [process.execPath, file, 'scrape', '--context', Buffer.from(JSON.stringify(context)).toString('base64')];
+  Configuration.resetGlobalState();
+  const done = vm.runInNewContext(compiled, {
+    URL, AbortSignal, Buffer, exports: {}, require, process: { argv },
+    Date: class extends Date { static now() { return now; } },
+    setTimeout(resolve, ms) { now += ms; resolve(); },
+    console: { log: raw => products.push(JSON.parse(raw)), error: line => logs.push(line) },
+    async fetch(url, opts) {
+      calls.push({ url, time: now });
+      assert.equal(opts.redirect, 'manual');
+      assert.ok(opts.signal instanceof AbortSignal);
+      const next = responses[calls.length - 1];
+      assert.ok(next, 'Unexpected request: ' + url);
+      if (next instanceof Error) throw next;
+      now += next.elapsed || 0;
+      return typeof next === 'string' ? new Response(next) : new Response(next.body || 'blocked', next);
+    }
+  }).finally(() => Configuration.resetGlobalState());
+  const summary = () => JSON.parse(logs.find(s => s.includes('Collection summary: ')).split('Collection summary: ')[1]);
+  return { calls, products, logs, done, summary };
+}
+
+test('Bright123 stops immediately on 429 or 403 and retains already collected prices', async () => {
+  for (const status of [429, 403]) {
+    const blocked = { status, headers: { 'Retry-After': '120' } };
+    const discovery = run([blocked]);
+    await assert.rejects(discovery.done, new RegExp('HTTP ' + status));
+    assert.equal(discovery.calls.length, 1);
+    const detail = run([sitemap(3), product, blocked, product]);
+    await assert.rejects(detail.done, /incomplete: 1\/3 pages, 1 prices.*Retry-After: 120/);
+    assert.ok(detail.logs.some(line => line.startsWith('ERROR: Bright123 incomplete') && line.includes('HTTP ' + status)));
+    assert.equal(detail.calls.length, 3);
+    assert.equal(detail.products.length, 1);
+    assert.equal(detail.products[0].competitor_url, url(0));
+    assert.equal(detail.products[0].competitor_price, 1299.5);
+    assert.equal(detail.products[0].currency_code, 'SEK');
+    assert.equal(detail.summary().handled, 1);
+  }
+});
+
+test('Bright123 rejects partial, malformed, empty or off-site discovery without fallback requests', async () => {
+  for (const xml of [sitemap(2).slice(0, -5), '<urlset/>', entries([url(0), '']),
+    entries([url(0), 'https://other.invalid/articles/1']), { status: 206, body: sitemap(1) }]) {
+    const result = run([xml]);
+    await assert.rejects(result.done, /Bright123 incomplete/);
+    assert.equal(result.calls.length, 1);
+    assert.equal(result.products.length, 0);
+  }
+});
+
+test('Bright123 fails incomplete detail runs, even after valid observations', async () => {
+  for (const failure of [{ status: 206 }, { status: 503 }, new Error('timeout'), '<title>Access Denied</title>']) {
+    const result = run([sitemap(3), product, failure, product]);
+    await assert.rejects(result.done, /incomplete: 1\/3 pages, 1 prices/);
+    assert.equal(result.calls.length, 3);
+    assert.equal(result.products.length, 1);
+  }
+  const invalid = run([sitemap(2), product, '<html>Missing price</html>']);
+  await assert.rejects(invalid.done, /unreadable products/);
+  assert.equal(invalid.summary().invalidProduct, 1);
+  const none = run([sitemap(1), product.replace('7330566402486', '')]);
+  await assert.rejects(none.done, /no valid prices/);
+  assert.equal(none.summary().filtered, 1);
+});
+
+test('Bright123 checks the full list at a controlled pace, limiting only preview and validation', async () => {
+  for (const [options, expected] of [[{}, 24], [{ isTestRun: true }, 20], [{ isValidation: true }, 20]]) {
+    const result = run([sitemap(24), ...Array(24).fill(product)], options);
+    await result.done;
+    assert.equal(result.calls.length, 1 + expected);
+    assert.equal(result.summary().discovered, 24);
+    assert.equal(result.summary().handled, expected);
+    assert.equal(result.products.length, expected);
+    for (let i = 1; i < result.calls.length; i++) {
+      assert.ok(result.calls[i].time - result.calls[i - 1].time >= 220);
+    }
+  }
+  const duplicate = run([entries([url(1), url(1) + '#duplicate']), product]);
+  await duplicate.done;
+  assert.equal(duplicate.products.length, 1);
+});
+
+test('Bright123 honours the 105 minute run budget and does not request another detail', async () => {
+  const result = run([sitemap(2), { body: product, elapsed: 105 * 60000 }, product]);
+  await assert.rejects(result.done, /collection time limit/);
+  assert.equal(result.calls.length, 2);
+  assert.equal(result.products.length, 1);
+});
