@@ -80,6 +80,7 @@ test('API verifies the exact displayed price per product and store, never using 
         ...product,
         competitor_prices: [
           { competitor_id: 'a', new_competitor_price: '100.00' },
+          { competitor_id: 'b', new_competitor_price: 90 },
           { competitor_id: 'b', new_competitor_price: 95, changed_at: '2026-12-22' },
           { competitor_id: 'c', new_competitor_price: 0 },
         ],
@@ -338,4 +339,53 @@ test('changing filters cancels old responses, preserves new products and does no
   await render();
   assert.equal(pending.length, 2);
   assert.match(container.textContent, /Second/);
+});
+
+test('latest price fallback respects owner and product holds without filtering history or rechecking RPC results', async () => {
+  const first = { product_id: 'item', competitor_id: 'a', new_competitor_price: 499 };
+  const visible = { product_id: 'item', competitor_id: 'b', new_competitor_price: 590 };
+  const own = { product_id: 'item', integration_id: 'integration', new_our_retail_price: 620 };
+  const history = [first, visible, own, { ...first, new_competitor_price: 599 }];
+  let holds = { data: [{ competitor_id: 'a' }], count: 1 };
+  let holdQueries = 0;
+  const db = {
+    from(table) {
+      if (table === 'price_changes_competitors') return {
+        select() { return this; }, eq() { return this; }, order: async () => ({ data: history }),
+      };
+      assert.equal(table, 'competitor_price_holds');
+      holdQueries++;
+      return {
+        select(column, options) {
+          assert.equal(column, 'competitor_id');
+          assert.equal(options.count, 'exact');
+          return this;
+        },
+        eq(key, value) {
+          if (key === 'user_id') { assert.equal(value, 'owner'); return this; }
+          assert.equal(key, 'product_id');
+          assert.equal(value, 'item');
+          return holds;
+        },
+      };
+    },
+    rpc: async name => ({ data: name === 'get_product_price_history' ? history : [visible, own] }),
+  };
+  const { getLatestCompetitorPrices, getProductPriceHistory } = load('lib/services/product-service.ts', {
+    '@/lib/supabase/server': { createSupabaseAdminClient: () => db },
+    '@/lib/utils/uuid': { ensureUUID: id => id },
+    './brand-service': {},
+  });
+  const latest = async () => Array.from(await getLatestCompetitorPrices('owner', 'item'));
+  assert.deepEqual(await latest(), [visible, own]);
+  assert.deepEqual(Array.from(await getProductPriceHistory('owner', 'item')), history);
+  assert.equal(holdQueries, 0);
+  db.rpc = async () => ({ error: { message: 'fallback' } });
+  assert.deepEqual(await latest(), [visible, own]);
+  holds = { data: [], count: 0 };
+  assert.deepEqual(await latest(), [first, visible, own]);
+  holds = { data: [], count: 1 };
+  assert.deepEqual(await latest(), [own]);
+  holds = { error: { message: 'unavailable' } };
+  assert.deepEqual(await latest(), [own]);
 });

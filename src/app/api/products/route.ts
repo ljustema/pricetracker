@@ -176,6 +176,7 @@ export async function POST(request: NextRequest) {
           source_prices[id] = { price, source_type: 'competitor', source_name: item.competitor_name || 'Unknown' };
           const timestamp = verifiedAt(observations, product.id, id, price);
           if (timestamp) competitor_verified_at[id] = timestamp;
+          else delete competitor_verified_at[id];
         }
       }
 

@@ -171,3 +171,25 @@ The second Google export runs at 08.00 local and Meta at 08.10. Verify the
 08.35 Meta and 08.40 Google checks. They report missing or late matching.
 Both external feeds are scheduled for 09.00. Verify actual import history
 in Merchant Center and Commerce Manager separately.
+
+## Contradictory variants
+
+A hold applies to one account, product and competitor. It removes the
+verified observation from both matching windows and keeps the original
+price, verification time, URL and contradictory identifiers in
+`competitor_price_holds`. Price change history remains available for audit.
+The product listing, latest-price queries and raw-history fallback exclude
+the held source, including older prices for the same product and competitor.
+
+A rejected EAN/SKU conflict automatically holds a prior UTC day's observation
+only when the EAN target, URL and price agree with the rejected row. This
+avoids revoking a price just verified for a sibling on a shared page.
+For other cases, compare the live variant, EAN, SKU, price, URL and time
+against the stored observation before applying a reviewed hold.
+
+An accepted scrape with a later timestamp, matching EAN, brand, normalized
+SKU and package marker, URL and positive price releases the hold in the
+same transaction as the new observation. Other attempts remain excluded
+and can be logged as `held_competitor_identity`. A hold does not rewrite
+discounts already applied in the shop. Test all three processors and the
+read paths with `bash scripts/test-sql.sh`.

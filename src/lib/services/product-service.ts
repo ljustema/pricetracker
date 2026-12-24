@@ -433,9 +433,23 @@ export async function getLatestCompetitorPrices(
         return [];
       }
 
+      // The normal RPC excludes rejected offers. The raw history fallback must
+      // apply the same holds to every change, including older prices for that shop.
+      const { data: holds, count, error: holdsError } = await supabase
+        .from('competitor_price_holds')
+        .select('competitor_id', { count: 'exact' })
+        .eq('user_id', uuid)
+        .eq('product_id', productId);
+
+      const held = !holdsError && holds && holds.length === count
+        ? new Set(holds.map(row => row.competitor_id))
+        : null;
+      if (!held) console.error('Cannot verify rejected competitor prices in fallback.');
+
       // Get only the latest price change for each competitor
       const latestPrices = new Map<string, PriceChange>();
       fallbackData.forEach((priceChange: PriceChange) => {
+        if (priceChange.competitor_id && (!held || held.has(priceChange.competitor_id))) return;
         const sourceId = priceChange.competitor_id || priceChange.integration_id;
         if (sourceId && !latestPrices.has(sourceId)) {
           latestPrices.set(sourceId, priceChange);
