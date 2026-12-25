@@ -77,7 +77,9 @@ const CONFIG = {
       MAX_CONCURRENCY: 1,
       BATCH_SIZE: 100,
       REQUEST_TIMEOUT: 30, // Seconds, including reading the body
-      REQUEST_DELAY: 220, // Milliseconds between request starts, including discovery
+      MAX_PAGES: 600, // At five seconds per page, leave time for slow responses and the rest of the queue
+      DISCOVERY_PAGES: 12,
+      REQUEST_DELAY: 5000, // Milliseconds between request starts, including discovery
       RUN_LIMIT_MS: 105 * 60 * 1000, // Leave time for the worker to flush and report
     },
 
@@ -125,6 +127,7 @@ const CONFIG = {
     isTestRun?: boolean;
     isValidation?: boolean;
     run_id?: string;
+    brightCatalog?: { known: string[]; seen: string[]; skus: string[] };
   }
 
   interface StockData {
@@ -172,6 +175,7 @@ const CONFIG = {
     batch_size?: number;
     max_concurrency?: number;
     collection_strategy: 'api' | 'scraping';
+    catalog_plan: 'bright123_v1';
   }
 
   // ------------------------------------ //
@@ -203,13 +207,14 @@ const CONFIG = {
   function getMetadata(): ScriptMetadata {
     const metadata: ScriptMetadata = {
       name: "Bright123 Crawlee Scraper",
-      version: "1.2.0",
-      description: "Checks the Bright123 product sitemap sequentially and stops on rate limits or incomplete requests.",
+      version: "1.3.0",
+      description: "Checks known own products and a rotating discovery sample. Stops on rate limits or an incomplete plan.",
       target_url: CONFIG.SITE.BASE_URL,
       required_libraries: ["crawlee", "cheerio", "fast-xml-parser", "yargs"],
       batch_size: CONFIG.PERFORMANCE.BATCH_SIZE,
       max_concurrency: CONFIG.PERFORMANCE.MAX_CONCURRENCY,
-      collection_strategy: "scraping"
+      collection_strategy: "scraping",
+      catalog_plan: "bright123_v1"
     };
     return metadata;
   }
@@ -257,7 +262,7 @@ const CONFIG = {
       const response = await fetch(url, {
         signal: AbortSignal.timeout(Math.min(remaining, REQUEST_TIMEOUT * 1000)),
         redirect: 'manual',
-        headers: { Accept: accept, 'User-Agent': 'PriceTracker/1.2' }
+        headers: { Accept: accept, 'User-Agent': 'PriceTracker/1.3' }
       });
       if (response.status !== 200) {
         const after = response.headers.get('retry-after');
@@ -275,13 +280,13 @@ const CONFIG = {
 
   // Validate raw XML before parsing. A truncated sitemap must not turn into
   // an apparently complete short list via a tolerant HTML parser.
-  function readBrightSitemap(xml: string): string[] {
+  function readBrightSitemap(xml: string): Map<string, string> {
     if (XMLValidator.validate(xml) !== true) throw new Error('Invalid or incomplete Bright123 sitemap XML');
     const parser = new XMLParser({
-      ignoreAttributes: true, removeNSPrefix: true, processEntities: false, parseTagValue: false
+      ignoreAttributes: false, removeNSPrefix: true, processEntities: false, parseTagValue: false
     });
     const entries = parser.parse(xml).urlset?.url;
-    const urls = new Set<string>();
+    const urls = new Map<string, string>();
     for (const entry of Array.isArray(entries) ? entries : [entries]) {
       if (typeof entry?.loc !== 'string' || !entry.loc.trim()) {
         throw new Error('Bright123 sitemap contains a missing or invalid location');
@@ -292,10 +297,53 @@ const CONFIG = {
         throw new Error('Unexpected Bright123 product location');
       }
       url.hash = '';
-      urls.add(url.href);
+      if (!urls.has(url.href)) urls.set(url.href, String(entry['@_ref'] ?? '').trim());
     }
     if (!urls.size) throw new Error('Bright123 discovery returned no product URLs');
-    return [...urls];
+    return urls;
+  }
+
+  // Only the fresh sitemap supplies request targets. Database URLs and
+  // supplier references are ordering hints, never identity or price evidence.
+  function planBrightPages(entries: Map<string, string>, context: ScriptContext) {
+    const urls = [...entries.keys()];
+    if (context.isValidation || context.isTestRun) {
+      const limit = context.isValidation ? CONFIG.TEST_SETTINGS.VALIDATION_MODE_LIMIT : CONFIG.TEST_SETTINGS.TEST_MODE_LIMIT;
+      return urls.slice(0, limit);
+    }
+    const { MAX_PAGES, DISCOVERY_PAGES } = CONFIG.PERFORMANCE;
+    if (urls.length <= MAX_PAGES && !context.brightCatalog) return urls;
+    const catalog = context.brightCatalog;
+    if (!catalog || !Array.isArray(catalog.known) || !Array.isArray(catalog.seen) || !Array.isArray(catalog.skus)) {
+      throw new Error('Missing Bright123 catalog plan');
+    }
+    const known = [...new Set(catalog.known.filter(url => entries.has(url)))];
+    if (catalog.known.length && !known.length) throw new Error('No known Bright123 links found in sitemap');
+    const refresh = known.slice(0, MAX_PAGES);
+    const seen = new Set([...known, ...catalog.seen]);
+    const key = (sku: string) => sku.toUpperCase().replace(/[^A-Z0-9]/g, '');
+    const skus = new Set(catalog.skus.map(key).filter(Boolean));
+    const likely: string[] = [], other: string[] = [];
+    for (const [url, ref] of entries) {
+      if (seen.has(url)) continue;
+      // Bright123 often prepends two brand letters to the supplier SKU.
+      const candidate = skus.has(key(ref)) || (/^[A-ZÅÄÖ]{2}/i.test(ref) && skus.has(key(ref.slice(2))));
+      (candidate ? likely : other).push(url);
+    }
+    // Rotate even when a candidate had no usable identifiers on a prior day.
+    const day = Math.floor(Date.now() / 86400000);
+    function rotate(pool: string[]) {
+      if (!pool.length) return pool;
+      const start = (day * DISCOVERY_PAGES) % pool.length;
+      return pool.slice(start).concat(pool.slice(0, start));
+    }
+    const budget = Math.min(DISCOVERY_PAGES, MAX_PAGES - refresh.length);
+    const candidates = rotate(likely), rest = rotate(other);
+    const primary = Math.min(candidates.length, Math.max(0, budget - 2));
+    const discover = [...candidates.slice(0, primary), ...rest, ...candidates.slice(primary)].slice(0, budget);
+    logProgress('Bright123 plan: ' + refresh.length + '/' + known.length + ' known own links, ' +
+      discover.length + ' discovery links, ' + (new Set(catalog.known).size - known.length) + ' absent from sitemap', 1);
+    return refresh.concat(discover);
   }
 
   // ------------------------------------ //
@@ -727,12 +775,10 @@ function productPassesFilters(product: ScrapedProductData, context: ScriptContex
     try {
       const xml = await read(CONFIG.COLLECTION_STRATEGY.SCRAPING.URL_DISCOVERY.SITEMAP.INDEX_URL, 'application/xml,text/xml');
       const urls = readBrightSitemap(xml);
-      summary.discovered = urls.length;
-      const limit = isValidation ? CONFIG.TEST_SETTINGS.VALIDATION_MODE_LIMIT
-        : isTestRun ? CONFIG.TEST_SETTINGS.TEST_MODE_LIMIT : urls.length;
-      const planned = urls.slice(0, limit);
+      summary.discovered = urls.size;
+      const planned = planBrightPages(urls, context);
       summary.planned = planned.length;
-      logProgress('Found ' + urls.length + ' unique URLs, checking ' + planned.length + ' products', 1);
+      logProgress('Found ' + urls.size + ' unique URLs, checking ' + planned.length + ' products', 1);
 
       // A static list needs no background producers, sessions or retry queue.
       const list = await RequestList.open(null, planned.map(url => ({ url, uniqueKey: url })));

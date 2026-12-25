@@ -193,3 +193,23 @@ same transaction as the new observation. Other attempts remain excluded
 and can be logged as `held_competitor_identity`. A hold does not rewrite
 discounts already applied in the shop. Test all three processors and the
 read paths with `bash scripts/test-sql.sh`.
+
+## Bright123 collection
+
+The worker and stored script use `catalog_plan: bright123_v1`. Every run
+reads the entire current sitemap. For article details the worker supplies
+the oldest known own links, previously seen links and active own SKUs
+from the same account. Only sitemap URLs are requested. After refreshing
+known products the collector checks up to 12 rotating, previously unseen
+links, prioritizing plausible supplier references. References never supply
+an identity or price. The ordinary page parser and database matcher must
+confirm them. At most 600 pages are planned, with at least five seconds
+between request starts and a 105-minute deadline. Missing known links
+are counted separately. If none remain, the plan fails for review.
+
+A successful run covers the planned pages, not the entire Bright123 store.
+Check the discovery count, plan, handled pages, accepted prices and verified
+own rows separately. A 429 stops the run immediately, even during discovery.
+An interrupted run is ineligible for morning matching. The collector does
+not retry blocked requests. Deploy the worker before activating the script
+and catalog metadata together in Supabase.

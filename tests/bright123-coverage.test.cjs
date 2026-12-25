@@ -96,7 +96,7 @@ test('Bright123 checks the full list at a controlled pace, limiting only preview
     assert.equal(result.summary().handled, expected);
     assert.equal(result.products.length, expected);
     for (let i = 1; i < result.calls.length; i++) {
-      assert.ok(result.calls[i].time - result.calls[i - 1].time >= 220);
+      assert.ok(result.calls[i].time - result.calls[i - 1].time >= 5000);
     }
   }
   const duplicate = run([entries([url(1), url(1) + '#duplicate']), product]);
@@ -109,4 +109,41 @@ test('Bright123 honours the 105 minute run budget and does not request another d
   await assert.rejects(result.done, /collection time limit/);
   assert.equal(result.calls.length, 2);
   assert.equal(result.products.length, 1);
+});
+
+test('Bright123 prioritizes known own offers and rotates a small discovery budget without trusting references', async () => {
+  const xml = sitemap(2000).replace('ref="999"', 'ref="BE001234"');
+  const brightCatalog = { known:[url(1100),url(430),url(430),'https://other.invalid/articles/abc'],
+    seen:[url(1100),url(1)], skus:['001-234'] };
+  const result = run([xml, ...Array(14).fill(product)], {brightCatalog});
+  await result.done;
+  assert.equal(result.summary().discovered, 2000);
+  assert.equal(result.summary().planned, 14);
+  assert.equal(result.summary().handled, 14);
+  const links = result.calls.slice(1).map(c=>c.url);
+  assert.deepEqual(links.slice(0,3), [url(1100),url(430),url(999)]);
+  assert.ok(!links.includes(url(1)) && links.every(u=>u.startsWith(site+'/')));
+  assert.equal(new Set(links).size,14);
+  assert.equal(result.products[2].ean,'7330566402486');
+  assert.equal(result.products[2].sku, null);
+  for (let i=1;i<result.calls.length;i++) assert.ok(result.calls[i].time - result.calls[i-1].time >= 5000);
+});
+
+test('Bright123 cannot silently treat an unavailable catalog or failed known URL as successful', async () => {
+  for (const context of [{}, {brightCatalog:{known:[url(9999)],seen:[],skus:[]}}]) {
+    const result = run([sitemap(1000)], context);
+    await assert.rejects(result.done,/Missing Bright123 catalog plan|No known Bright123 links/);
+    assert.equal(result.calls.length,1);
+  }
+  const limited = run([sitemap(1000),product,{status:429}], {brightCatalog:{known:[url(351),url(54)],seen:[],skus:[]}});
+  await assert.rejects(limited.done,/incomplete: 1\/14 pages.*429/);
+  assert.deepEqual(limited.calls.slice(1).map(c=>c.url), [url(351),url(54)]);
+});
+
+test('Bright123 caps large refreshes, checks oldest eligible URLs first and still enforces the time limit', async () => {
+  const known = Array.from({length:650}, (_,i)=>url(700-i));
+  const result = run([sitemap(800),{body:product,elapsed:105*60000}],{brightCatalog:{known,seen:[],skus:[]}});
+  await assert.rejects(result.done,/incomplete: 1\/600 pages.*time limit/);
+  assert.equal(result.calls[1].url,url(700));
+  assert.equal(result.calls.length,2);
 });

@@ -416,7 +416,9 @@ async function fetchAndProcessJob() {
       ? await loadLjusbutikPlan(claimedJob, scraper, supabase) : null;
     const legacyLjusbutik = !scraper.script_metadata?.catalog_plan && !job.is_test_run && !job.is_validation_run &&
       /^https?:\/\/(?:www\.)?ljusbutik\.se(?:[/?#]|$)/i.test(scraper.url);
-    const { fetchAllCatalogRows } = await import('./catalog-context');
+    const { fetchAllCatalogRows, loadBrightCatalog } = await import('./catalog-context');
+    const brightCatalog = !preview && scraper.script_metadata?.catalog_plan === 'bright123_v1'
+      ? await loadBrightCatalog(supabase, job.scraper_id) : null;
 
     if (usesLampanCatalog) {
         const result = await supabase.rpc('get_competitor_catalog_context', { p_scraper_id: job.scraper_id });
@@ -592,6 +594,7 @@ async function fetchAndProcessJob() {
           isValidation: job.is_validation_run ?? false, // Assuming a field like is_validation_run on the job, or default
           run_id: job.id,
           ...(usesLampanCatalog && { lampanCatalog }),
+          ...(brightCatalog && { brightCatalog }),
           ...(ljusbutik?.catalog && { ljusbutikCatalog: ljusbutik.catalog }),
           // Include supplier information if this is a supplier scraper
           ...(supplierInfo && { supplierInfo }),

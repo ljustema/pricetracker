@@ -38,3 +38,19 @@ test('overlapping periodic/final log flushes cannot overwrite the final report w
  const flush=()=>queue.run('job',async()=>{const next=buffer.splice(0);const before=[...stored];await new Promise(resolve=>setTimeout(resolve,next.includes('first')?20:1));stored=[...before,...next]});
  const first=flush();await new Promise(resolve=>setTimeout(resolve,1));buffer.push('final report');const final=flush();await Promise.all([first,final]);assert.deepEqual(stored,['first','final report']);
 });
+
+test('Bright123 uses the complete account catalog, preserving oldest-first known URLs and omitting unrelated fields', async () => {
+  const { loadBrightCatalog } = require('../dist/catalog-context');
+  const data = { version: 1, known: [{url:'/two'},{url:'/one'}], seen: [{url:'/other'}],
+    ownProducts: [{sku:'007',ean:'not passed'}, {sku:null}] };
+  const ctx = await loadBrightCatalog({rpc: async (name, args) => {
+    assert.equal(name, 'get_competitor_catalog_context');
+    assert.deepEqual(args, {p_scraper_id:'source'});
+    return { data };
+  }}, 'source');
+  assert.deepEqual(ctx, {known:['/two','/one'], seen:['/other'], skus:['007']});
+  for (const invalid of [{...data, known:null}, {...data, seen:[{}]}, {...data, ownProducts:[]}, {...data, version:0}]) {
+    await assert.rejects(loadBrightCatalog({rpc:async()=>({data:invalid})}, 'source'), /complete Bright123 catalog/);
+  }
+  await assert.rejects(loadBrightCatalog({rpc:async()=>({error:'failed',data})}, 'source'), /complete Bright123 catalog/);
+});
