@@ -31,7 +31,7 @@ run_sql_suite tests/sql/google-feed-finalize.test.sql
 run_sql_suite tests/sql/google-feed-matched-product.test.sql tests/sql/price-identity-export.test.sql \
   tests/sql/competitor-identifier-conflicts.test.sql tests/sql/verified-zero-sku.test.sql \
   tests/sql/competitor-price-holds.test.sql \
-  tests/sql/held-price-views.test.sql
+  tests/sql/held-price-views.test.sql tests/sql/protect-verified-variant-identity.test.sql
 run_sql_suite tests/sql/scraper-run-lifecycle.test.sql
 run_sql_suite tests/sql/morning.fixture.sql supabase/migrations/20261223122000_price_matching_morning_status.sql tests/sql/morning.test.sql \
   tests/sql/partial-morning.fixture.sql supabase/migrations/20261223130000_partial_morning_export.sql \
