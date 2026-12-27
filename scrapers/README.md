@@ -173,5 +173,26 @@ regression with `node --test tests/ljusbutik-recovery.test.cjs`.
 
 The daily report annotates failures with the status of later runs of the
 same source. It can show counts by rejection reason within the existing
-Elstore warning groups if all necessary rows are available. Delivery
-signatures for issues-only mode and warning thresholds are unchanged.
+Elstore warning groups if all necessary rows are available.
+
+### Actionable warning emails
+
+The utility worker checks the `issues_only` preference every 15 minutes.
+Deploy the `actionable_operational_alerts` migration before the worker.
+The worker reads only active sources and their two newest non-test runs.
+It emails once per source and issue type. A running retry holds the incident
+open. Recovery allows another alert if the same issue recurs.
+
+- Daily failures and zero-product results require review. The hourly
+  Ljusbutik discovery plan may legitimately finish without new products.
+  Allow one hourly failure for automatic retry, up to seven hours including
+  the overnight queue. Alert on a second consecutive failure.
+- Review jobs still waiting or running after two hours, accounting for
+  integration progress. Daily sources are overdue after 30 hours.
+- Count rejections within the latest finished run, using its start and
+  completion timestamps because rejection rows lack a run ID. Warn at 25
+  or more identity and brand safeguards combined when they exceed 2% of
+  products. Other reasons trigger separately at 25 rows.
+
+The optional daily summary keeps its 24-hour history. Neither notification
+mode changes product validation, holds, or price matching.

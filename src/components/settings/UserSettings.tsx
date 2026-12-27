@@ -356,9 +356,14 @@ export default function UserSettings({ user }: UserSettingsProps) {
                 <SelectContent>
                   <SelectItem value="disabled">Disabled</SelectItem>
                   <SelectItem value="daily">Daily summary and warnings</SelectItem>
-                  <SelectItem value="issues_only">Only failures or missing runs</SelectItem>
+                  <SelectItem value="issues_only">New issues requiring action</SelectItem>
                 </SelectContent>
               </Select>
+              {form.watch("operational_report_mode") === "issues_only" && (
+                <p className="text-xs text-gray-500">
+                  We only email you when a new issue needs your attention. We won’t send reminders while it remains unresolved.
+                </p>
+              )}
             </div>
           </CardContent>
           <CardFooter className="flex justify-end">

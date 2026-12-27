@@ -1,4 +1,4 @@
-import { createHash } from 'crypto';
+import { assessSource, type AlertSource } from './actionable-alerts';
 import type { SupabaseClient } from '@supabase/supabase-js';
 
 type ReportMode = 'disabled' | 'daily' | 'issues_only';
@@ -13,7 +13,6 @@ interface Issue {
   category: string;
   name: string;
   detail: string;
-  // Display only. The issues_only delivery signature is based on detail.
   dailyNotes?: string[];
 }
 
@@ -89,19 +88,55 @@ export class OperationalReportService {
   }
 
   private async processUser(settings: ReportSettings): Promise<void> {
-    if (!settings.operational_report_email) return;
-    const summary = await this.buildSummary(settings.user_id, settings.operational_report_mode === 'daily');
+    if (!settings.operational_report_email || settings.operational_report_mode === 'disabled') return;
     const now = new Date();
     const reportDate = now.toISOString().slice(0, 10);
-
-    if (settings.operational_report_mode === 'daily' && now.getUTCHours() >= DAILY_REPORT_UTC_HOUR) {
-      await this.deliver(settings, 'daily', reportDate, '', summary);
+    if (settings.operational_report_mode === 'daily') {
+      if (now.getUTCHours() >= DAILY_REPORT_UTC_HOUR) {
+        const summary = await this.buildSummary(settings.user_id);
+        await this.deliver(settings, 'daily', reportDate, '', this.renderReport(summary));
+      }
+      return;
     }
-    if (settings.operational_report_mode === 'issues_only' && summary.issues.length > 0) {
-      const signature = createHash('sha256')
-        .update(summary.issues.map(issue => `${issue.category}:${issue.name}:${issue.detail}`).sort().join('|'))
-        .digest('hex');
-      await this.deliver(settings, 'issues', reportDate, signature, summary);
+
+    const { data: open, error: loadError } = await this.supabase.from('operational_report_deliveries')
+      .select('id, issue_signature, status').eq('user_id', settings.user_id)
+      .eq('report_type', 'issues').is('resolved_at', null);
+    if (loadError) throw new Error(loadError.message);
+    const { data, error } = await this.supabase.rpc('operational_alert_sources', { p_user_id: settings.user_id });
+    if (error || !Array.isArray(data)) throw new Error(error?.message || 'Missing alert snapshot');
+
+    const unresolved = new Set<string>();
+    for (const source of data as AlertSource[]) {
+      const prefix = source.kind + '/' + source.source_id + '/';
+      const { issue, pending } = assessSource(source, now.getTime());
+      if (pending) {
+        // Keep the existing incident open until we know the retry outcome.
+        for (const row of open || []) {
+          if (row.issue_signature.startsWith(prefix)) unresolved.add(row.issue_signature);
+        }
+      }
+      if (!issue) continue;
+      const signature = prefix + issue.category;
+      unresolved.add(signature);
+      if (open?.some(row => row.issue_signature === signature && row.status !== 'failed')) continue;
+      const runId = source.runs[0]?.id;
+      const path = source.kind === 'integration' ? 'integrations' : runId
+        ? `scrapers/${encodeURIComponent(source.source_id)}/run?runId=${encodeURIComponent(runId)}`
+        : 'scrapers';
+      const html = `<h1>PriceTracker operations warning</h1>
+        <h2>${this.escape(issue.name)}</h2><p><strong>${this.escape(issue.category)}</strong></p>
+        <p>${this.escape(issue.detail)}</p>
+        <p><a href="https://www.pricetracker.se/app-routes/${path}">Review in PriceTracker</a></p>`;
+      await this.deliver(settings, 'issues', reportDate, signature, html);
+    }
+
+    const resolved = (open || []).filter(row => !unresolved.has(row.issue_signature));
+    if (resolved.length) {
+      const { error: closeError } = await this.supabase.from('operational_report_deliveries')
+        .update({ resolved_at: now.toISOString() }).eq('user_id', settings.user_id)
+        .in('id', resolved.map(row => row.id)).is('resolved_at', null);
+      if (closeError) throw new Error(closeError.message);
     }
   }
 
@@ -130,7 +165,7 @@ export class OperationalReportService {
     return { count: count ?? 0, sample: data?.[0], dailyNotes };
   }
 
-  private async buildSummary(userId: string, daily = true) {
+  private async buildSummary(userId: string) {
     const since = new Date(Date.now() - DAY_MS).toISOString();
     const [scrapersResult, scraperRunsResult, integrationsResult, integrationRunsResult] = await Promise.all([
       this.supabase.from('scrapers').select('id, name, url, last_run').eq('user_id', userId).eq('is_active', true),
@@ -158,8 +193,8 @@ export class OperationalReportService {
         if (run.scraper_id === scraper.id) products += run.product_count ?? 0;
       }
       const [other, conflicts] = await Promise.all([
-        this.rejections(scraper.id, since, 'other', daily),
-        this.rejections(scraper.id, since, 'ean', daily),
+        this.rejections(scraper.id, since, 'other', true),
+        this.rejections(scraper.id, since, 'ean', true),
       ]);
       const groups = [{ scraper, ...other }];
       if (conflicts.count > products * ELSTORE_EAN_WARNING_RATE) groups.push({ scraper, ...conflicts });
@@ -175,7 +210,7 @@ export class OperationalReportService {
       const name = this.lookupName(scrapers, run.scraper_id);
       if (run.status === 'failed') issues.push({
         category: 'Scraper failed', name, detail: run.error_message || 'Unknown error',
-        dailyNotes: daily ? [failureStatus(run, scraperRuns.filter(item => item.scraper_id === run.scraper_id))] : undefined,
+        dailyNotes: [failureStatus(run, scraperRuns.filter(item => item.scraper_id === run.scraper_id))],
       });
       else if (['pending', 'initializing', 'running'].includes(run.status) && now - new Date(run.created_at).getTime() > STUCK_MS) {
         issues.push({ category: 'Scraper job stuck', name, detail: `Status: ${run.status}` });
@@ -203,7 +238,7 @@ export class OperationalReportService {
       const name = this.lookupName(integrations, run.integration_id);
       if (run.status === 'failed') issues.push({
         category: 'Integration failed', name, detail: run.error_message || 'Unknown error',
-        dailyNotes: daily ? [failureStatus(run, integrationRuns.filter(item => item.integration_id === run.integration_id))] : undefined,
+        dailyNotes: [failureStatus(run, integrationRuns.filter(item => item.integration_id === run.integration_id))],
       });
       else if (['pending', 'initializing', 'running', 'processing'].includes(run.status) && now - new Date(run.created_at).getTime() > STUCK_MS) {
         issues.push({ category: 'Integration job stuck', name, detail: `Status: ${run.status}` });
@@ -212,7 +247,7 @@ export class OperationalReportService {
     return { scrapers, scraperRuns, integrations, integrationRuns, issues };
   }
 
-  private async deliver(settings: ReportSettings, reportType: 'daily' | 'issues', reportDate: string, signature: string, summary: Awaited<ReturnType<OperationalReportService['buildSummary']>>): Promise<void> {
+  private async deliver(settings: ReportSettings, reportType: 'daily' | 'issues', reportDate: string, signature: string, html: string): Promise<void> {
     const { data, error } = await this.supabase.from('operational_report_deliveries').insert({
       user_id: settings.user_id, report_type: reportType, report_date: reportDate,
       issue_signature: signature, recipient_email: settings.operational_report_email, status: 'pending',
@@ -226,14 +261,16 @@ export class OperationalReportService {
           .eq('report_type', reportType);
         existingQuery = reportType === 'daily'
           ? existingQuery.eq('report_date', reportDate)
-          : existingQuery.eq('issue_signature', signature);
+          : existingQuery.eq('issue_signature', signature).is('resolved_at', null);
         const { data: existing, error: existingError } = await existingQuery.maybeSingle();
         if (existingError) throw new Error(`Failed to load report delivery: ${existingError.message}`);
         if (!existing || existing.status !== 'failed') return;
         deliveryId = existing.id;
-        await this.supabase.from('operational_report_deliveries').update({
-          status: 'pending', error_message: null,
-        }).eq('id', deliveryId);
+        const { data: claimed, error: claimError } = await this.supabase.from('operational_report_deliveries')
+          .update({ status: 'pending', error_message: null })
+          .eq('id', deliveryId).eq('status', 'failed').is('resolved_at', null).select('id').maybeSingle();
+        if (claimError) throw new Error(claimError.message);
+        if (!claimed) return;
       } else {
         throw new Error(`Failed to create report delivery: ${error.message}`);
       }
@@ -242,11 +279,12 @@ export class OperationalReportService {
     const result = await this.sendEmail(
       settings.operational_report_email!,
       reportType === 'issues' ? 'PriceTracker warning: scraper or integration issue' : 'PriceTracker daily operations report',
-      this.renderReport(summary, reportType)
+      html
     );
-    await this.supabase.from('operational_report_deliveries').update({
+    const { error: updateError } = await this.supabase.from('operational_report_deliveries').update({
       status: result.ok ? 'sent' : 'failed', sent_at: result.ok ? new Date().toISOString() : null, error_message: result.error || null,
     }).eq('id', deliveryId);
+    if (updateError) throw new Error(updateError.message);
   }
 
   private async sendEmail(to: string, subject: string, html: string): Promise<{ ok: boolean; error?: string }> {
@@ -264,15 +302,15 @@ export class OperationalReportService {
     }
   }
 
-  private renderReport(summary: Awaited<ReturnType<OperationalReportService['buildSummary']>>, type: 'daily' | 'issues'): string {
+  private renderReport(summary: Awaited<ReturnType<OperationalReportService['buildSummary']>>): string {
     const issues = summary.issues.length
       ? `<h2>Warnings</h2><ul>${summary.issues.map(issue => {
-        const notes = type === 'daily' && issue.dailyNotes?.length
+        const notes = issue.dailyNotes?.length
           ? `<ul>${issue.dailyNotes.map(note => `<li>${this.escape(note)}</li>`).join('')}</ul>` : '';
         return `<li><strong>${this.escape(issue.category)}:</strong> ${this.escape(issue.name)} - ${this.escape(issue.detail)}${notes}</li>`;
       }).join('')}</ul>`
       : '<p>No scraper or integration issues detected.</p>';
-    return `<h1>${type === 'issues' ? 'PriceTracker operations warning' : 'PriceTracker daily operations report'}</h1>
+    return `<h1>PriceTracker daily operations report</h1>
       <p>Summary for the last 24 hours:</p><ul>
       <li>Active scrapers: ${summary.scrapers.length}</li><li>Completed scraper runs: ${summary.scraperRuns.filter((run: { status: string }) => run.status === 'completed').length}</li>
       <li>Active integrations: ${summary.integrations.length}</li><li>Completed integration runs: ${summary.integrationRuns.filter((run: { status: string }) => run.status === 'completed').length}</li>

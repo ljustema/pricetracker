@@ -44,13 +44,11 @@ async function issues(options) {
   return (await fixture(options).buildSummary('u')).issues;
 }
 
-test('ordinary Elstore rejections alone do not trigger either email warning mode', async () => {
+test('ordinary Elstore rejections alone do not trigger a daily warning', async () => {
   const service = fixture();
   const summary = await service.buildSummary('u');
   assert.deepEqual(summary.issues, []);
-  assert.doesNotMatch(service.renderReport(summary, 'daily'), /Warnings|Maja|rejected/);
-  service.deliver = () => assert.fail('unexpected issues-only delivery');
-  await service.processUser({ user_id: 'u', operational_report_email: 'a@example.test', operational_report_mode: 'issues_only' });
+  assert.doesNotMatch(service.renderReport(summary), /Warnings|Maja|rejected/);
 });
 
 test('the 39-row incident still reports the failed run and a stuck job', async () => {
@@ -103,33 +101,19 @@ test('test runs never inflate production counts or hide a real rejection rate', 
   assert.deepEqual(summary.issues.map(i => i.category), ['Scraper rows rejected']);
 });
 
-test('daily report explains exact Elstore counts, without changing the issues-only signature or splitting warnings', async () => {
+test('daily report explains exact Elstore counts without splitting warnings', async () => {
   const service = fixture({ ean: 88, other: 6, reasons: {
     conflicting_competitor_ean_sku: 60, held_competitor_identity: 6, missing_competitor_brand: 1,
   } });
   const summary = await service.buildSummary('u');
   assert.equal(summary.issues.length, 1);
-  const daily = service.renderReport(summary, 'daily');
+  const daily = service.renderReport(summary);
   assert.match(daily, /73 scraped rows/);
   assert.match(daily, /60 rows. The EAN and SKU identified different products/);
   assert.match(daily, /6 rows. The price stayed on hold/);
   assert.match(daily, /6 rows. The SKU had no brand/);
   assert.match(daily, /1 row. No product matched/);
   assert.doesNotMatch(daily, /88 rows|Maja/);
-  assert.doesNotMatch(service.renderReport(summary, 'issues'), /on hold|different products/);
-
-  const detail = '73 scraped rows were rejected in the last 24 hours. Sample reason: missing_brand. Sample: Gift card.';
-  const signature = require('node:crypto').createHash('sha256')
-    .update('Scraper rows rejected:Elstore TypeScript Scraper 1:' + detail).digest('hex');
-  let calls = 0;
-  service.deliver = async (_, type, date, hash, report) => {
-    calls++;
-    assert.equal(type, 'issues');
-    assert.equal(report.issues[0].detail, detail);
-    assert.equal(hash, signature);
-  };
-  await service.processUser({ user_id: 'u', operational_report_email: 'a@example.test', operational_report_mode: 'issues_only' });
-  assert.equal(calls, 1);
 });
 
 test('daily report never extrapolates partial reason counts or mixes the separate EAN group', async () => {
@@ -137,7 +121,7 @@ test('daily report never extrapolates partial reason counts or mixes the separat
     reasons: { held_competitor_identity: 2 } });
   const summary = await service.buildSummary('u');
   assert.equal(summary.issues.length, 2);
-  const daily = service.renderReport(summary, 'daily');
+  const daily = service.renderReport(summary);
   assert.match(daily, /1001 scraped rows/);
   assert.doesNotMatch(daily, /on hold|SKU had no brand/);
   assert.match(daily, /28 rows. The EAN differed/);
@@ -155,10 +139,9 @@ test('daily warnings show recovery only for a later real run of the same source,
   ] });
   const summary = await service.buildSummary('u');
   assert.deepEqual(summary.issues.map(i => i.category), ['Scraper failed', 'Integration failed']);
-  const daily = service.renderReport(summary, 'daily');
+  const daily = service.renderReport(summary);
   assert.match(daily, /15\/17 planned.*Recovered\. A later run completed at .* UTC/);
   assert.match(daily, /Bad feed.*Unresolved\. No later successful run/);
-  assert.doesNotMatch(service.renderReport(summary, 'issues'), /Recovered|Unresolved/);
 });
 
 test('a later failure after a successful retry remains unresolved and all failed runs stay visible', async () => {
@@ -171,8 +154,128 @@ test('a later failure after a successful retry remains unresolved and all failed
   ] });
   const summary = await service.buildSummary('u');
   assert.equal(summary.issues.length, 2);
-  const daily = service.renderReport(summary, 'daily');
+  const daily = service.renderReport(summary);
   assert.match(daily, /First failure.*A newer failure remains unresolved/);
   assert.match(daily, /New failure.*Unresolved\. No later successful run/);
   assert.doesNotMatch(daily, /Recovered/);
+});
+
+function alertsFixture() {
+  const sources = [{
+    source_id: 's', name: 'Elstore <script>', kind: 'scraper', frequency: 'daily',
+    runs: [{ id: 'r', status: 'completed', products: 9352, created_at: ago(2), completed_at: ago(1) }],
+    rejections: { conflicting_ean_for_sku_brand: 88, conflicting_competitor_ean_sku: 60,
+      held_competitor_identity: 6, missing_brand: 6, missing_competitor_brand: 1 },
+  }];
+  const deliveries = [];
+  const emails = [];
+  const client = {
+    rpc(fn, params) {
+      assert.equal(fn, 'operational_alert_sources');
+      assert.deepEqual(params, { p_user_id: 'u' });
+      return { data: sources };
+    },
+    from(table) {
+      assert.equal(table, 'operational_report_deliveries');
+      let rows = deliveries.slice();
+      let patch, error;
+      return {
+        select() { return this; },
+        eq(k, v) { rows = rows.filter(r => r[k] === v); return this; },
+        is(k, v) { return this.eq(k, v); },
+        in(k, values) { rows = rows.filter(r => values.includes(r[k])); return this; },
+        insert(row) {
+          if (deliveries.some(d => d.issue_signature === row.issue_signature && !d.resolved_at)) {
+            error = { code: '23505' };
+            rows = [];
+          } else {
+            rows = [{ ...row, resolved_at: null, id: deliveries.length + 1 }];
+            deliveries.push(...rows);
+          }
+          return this;
+        },
+        update(update) { patch = update; return this; },
+        maybeSingle() { assert.ok(rows.length <= 1); return this.single(); },
+        single() { if (patch) rows.forEach(r => Object.assign(r, patch)); return { data: rows[0], error }; },
+        then(done) { if (patch) rows.forEach(r => Object.assign(r, patch)); done({ data: rows, error }); },
+      };
+    },
+  };
+  const service = new OperationalReportService(client);
+  service.sendEmail = async (to, subject, html) => { emails.push({ to, subject, html }); return { ok: true }; };
+  const check = (mode = 'issues_only') => service.processUser({
+    user_id: 'u', operational_report_email: 'a@example.test', operational_report_mode: mode,
+  });
+  return { check, sources, emails, deliveries, client, service };
+}
+
+test('no healthy email, one alert per incident, a fresh alert after confirmed recovery', async () => {
+  const { check, sources, emails, deliveries } = alertsFixture();
+  const source = sources[0];
+  const run = source.runs[0];
+  await check();
+  assert.equal(deliveries.length, 0);
+  run.status = 'failed';
+  run.http_status = 'HTTP 503';
+  await check('disabled');
+  assert.equal(emails.length, 0);
+  await check();
+  assert.match(emails[0].html, /HTTP 503.*Check the run log/);
+  assert.match(emails[0].html, /Elstore &lt;script&gt;/);
+  assert.match(emails[0].html, /scrapers\/s\/run\?runId=r/);
+  assert.doesNotMatch(emails[0].html, /last 24 hours|rejected/);
+  run.status = 'running';
+  run.started_at = ago(0.5);
+  await check();
+  run.status = 'failed';
+  run.id = 'retry';
+  run.http_status = 'HTTP 429';
+  await check();
+  assert.equal(emails.length, 1);
+  run.status = 'completed';
+  await check();
+  assert.ok(deliveries[0].resolved_at);
+  assert.equal(emails.length, 1);
+  run.status = 'failed';
+  await check();
+  assert.equal(emails.length, 2);
+  assert.equal(deliveries.length, 2);
+});
+
+test('changing counts do not repeat a warning and independent sources alert separately', async () => {
+  const { check, sources, emails, deliveries } = alertsFixture();
+  sources[0].rejections.missing_sku = 25;
+  await check();
+  assert.match(emails[0].html, /25 missing_sku/);
+  sources[0].rejections.missing_sku = 150;
+  sources.push({ ...sources[0], source_id: 'f', kind: 'integration', name: 'Feed',
+    runs: [{ status: 'failed', created_at: ago(1) }] });
+  await check();
+  assert.equal(emails.length, 2);
+  assert.match(emails[1].html, /Feed.*Integration failed/);
+  assert.doesNotMatch(emails[1].html, /Elstore/);
+  sources.pop();
+  await check();
+  assert.ok(deliveries[1].resolved_at);
+  assert.equal(deliveries[0].resolved_at, null);
+  assert.equal(emails.length, 2);
+});
+
+test('a failed delivery can retry and a missing snapshot cannot close an incident', async () => {
+  const { check, client, sources, deliveries, service, emails } = alertsFixture();
+  sources[0].runs[0].status = 'failed';
+  const send = service.sendEmail;
+  service.sendEmail = async () => ({ ok: false, error: 'unavailable' });
+  await check();
+  assert.equal(deliveries[0].status, 'failed');
+  service.sendEmail = send;
+  await check();
+  assert.equal(deliveries[0].status, 'sent');
+  const rpc = client.rpc;
+  client.rpc = () => ({ data: null, error: { message: 'unavailable' } });
+  await assert.rejects(check(), /unavailable/);
+  client.rpc = rpc;
+  await check();
+  assert.equal(deliveries.length, 1);
+  assert.equal(emails.length, 1);
 });
