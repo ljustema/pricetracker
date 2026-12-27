@@ -159,3 +159,19 @@ Run `node --test tests/bright123-coverage.test.cjs` to check error handling.
 
 Both scripts are stored on the matching Supabase scraper records. Compare
 script checksums after publishing. Preserve job history and scheduling.
+
+### Stockholms Ljusbutik 2.1.1 and daily report
+
+An unselected group of variants can display a starting price. Count it as
+a checked page only with the explicit variant selector, stock prompt,
+matching offer URL and currency, valid starting amount, brand and no
+supplier SKU or EAN. Such pages increment `variantGroups` in
+`LJUSBUTIK_COVERAGE`. They never emit a price, count as matched known
+products or renew a price timestamp. Failed parsing logs the product URL.
+Both 90% thresholds still apply. Exercise the 12 known / 5 discovery
+regression with `node --test tests/ljusbutik-recovery.test.cjs`.
+
+The daily report annotates failures with the status of later runs of the
+same source. It can show counts by rejection reason within the existing
+Elstore warning groups if all necessary rows are available. Delivery
+signatures for issues-only mode and warning thresholds are unchanged.

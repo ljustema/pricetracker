@@ -224,3 +224,66 @@ test('a large backlog gives older prices priority and allows continued discovery
   assert.equal(stats.discoveryMatched,4);
   assert.equal(stats.checked,38);
 });
+
+function variantGroup(n) {
+  return html(n,'939.00',
+    '<div class="stockInfo">Välj variant för att se lagerstatus</div>' +
+    '<select class="matrixtype"><option value="0" selected>Välj wattstyrka</option>' +
+    '<option value="433">3W</option><option value="434">6W</option></select>')
+    .replace('content="939.00"></span>', 'content="939.00">från 939 kr</span>')
+    .replace('S-'+n+'<','-<').replace(String(7319503057300+n),'-');
+}
+
+test('a confirmed unselected variant group is checked without a price or inferred identity', () => {
+  const page = variantGroup(16);
+  let groups = 0;
+  assert.equal(lib.parseOffer(page,product(16),()=>groups++),null);
+  assert.equal(groups,1);
+  for (const damaged of [
+    page.replace('SEK','EUR'), page.replace('939.00','0'), page.replace('939.00',''),
+    page.replace(product(16),product(15)), page.replace('itemprop="url"','itemprop="unrelated"'),
+    page.replace('matrixtype','unrelated'), page.replace('value="0"','value="433"'),
+    page.replace('value="434"','value="433"'), page.replace('se lagerstatus','beställa'),
+    page.replace('EAN-kod</td><td>-','EAN-kod</td><td>7319503057316'),
+    page.replace('artikelnummer</td><td>-','artikelnummer</td><td>S-16'),
+    page.replace('</h1>','</h1><div class="priceWrap"><span itemprop="offers"></span></div>'),
+    page.replace('itemprop="priceCurrency"','itemprop="other"'),
+  ]) assert.throws(()=>lib.parseOffer(damaged,product(16),()=>groups++),/price|currency|variant/);
+  assert.equal(groups,1);
+});
+
+test('12 known plus 5 new pages can yield 14 prices and two checked groups without lowering coverage', async () => {
+  const now=Date.now(), brand=base+'/sv/trademarks/brand';
+  async function replay(damaged=false, knownGroup=false) {
+    const p=plan(), rows=[];
+    p.known=p.known.slice(0,12);
+    p.pacing={version:1, target:100, hints:[12,13,14,15,16].map(product),cachedAt:now,brands:[brand],fallback:[product(18)]};
+    const result=await lib.scrape({ljusbutikCatalog:p},async url=>{
+      if(url===brand)return '<html></html>';
+      const n=Number(url.split('-').pop());
+      if((knownGroup && (n===0 || n===1)) || n===14 || n===15) {
+        const page=variantGroup(n);
+        return damaged ? page.replace('SEK','EUR') : page;
+      }
+      return n===12 ? html(n).replace('7319503057312','-').replace('S-12<','-<') : html(n);
+    },row=>rows.push(row),()=>now);
+    return {result,rows};
+  }
+  const {result,rows}=await replay();
+  assert.equal(result.knownMatched,12);
+  assert.equal(result.variantGroups,2);
+  assert.equal(result.checked,17);
+  assert.equal(result.failed,0);
+  assert.equal(result.prices,14);
+  assert.equal(result.discoveryAttempted,5);
+  assert.equal(rows.at(-1).progress.report.variantGroups,2);
+  assert.equal(rows.at(-1).progress.report.status,'completed');
+  assert.equal(rows.at(-1).progress.usage[0].count,5);
+  const checks=rows.flatMap(row=>row.urls||[]);
+  for(const n of [14,15]) {
+    assert.ok(checks.includes(product(n)));
+    assert.ok(!rows.some(row=>row.competitor_url===product(n)));
+  }
+  await assert.rejects(replay(true),/12\/12 known prices, 15\/17 planned pages checked.*90%/);
+  await assert.rejects(replay(false,true),/10\/12 known prices, 17\/17 planned pages checked.*90%/);
+});

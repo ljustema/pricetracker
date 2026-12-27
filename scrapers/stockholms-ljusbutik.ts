@@ -28,7 +28,7 @@ interface Catalog {
 
 function getMetadata() {
   return {
-    name: 'Stockholms Ljusbutik Product Scraper', version: '2.1.0',
+    name: 'Stockholms Ljusbutik Product Scraper', version: '2.1.1',
     description: 'Refresh previously matched products first, then rotate discovery across the sitemap',
     target_url: BASE, required_libraries: ['cheerio','fast-xml-parser','yargs'],
     batch_size: 1, max_concurrency: 1, collection_strategy: 'scraping', catalog_plan: 'ljusbutik_v1', adaptive_pacing: true,
@@ -109,7 +109,8 @@ function transport(request = fetch, wait = sleep, now = Date.now,
 
 async function sitemapProducts(read: (url: string) => Promise<string>): Promise<string[]> {
   const parser = new XMLParser({processEntities: false, parseTagValue: false});
-  const locations = (nodes: any) => (Array.isArray(nodes) ? nodes : [nodes])
+  type Link = { loc?: unknown };
+  const locations = (nodes: Link | Link[] | undefined) => (Array.isArray(nodes) ? nodes : [nodes])
     .map(node => node?.loc).filter((loc): loc is string => typeof loc === 'string');
   const index = parser.parse(await read(BASE + '/sitemap.xml'));
   const files = new Set(locations(index?.sitemapindex?.sitemap).filter(url => SITEMAP.test(url)));
@@ -149,7 +150,7 @@ interface StockData {
     stock_type: number;
     empty_stock_text?: string;
   }> | null;
-  raw_data: Record<string, any> | null;
+  raw_data: Record<string, unknown> | null;
 }
 
 interface ScrapedProductData {
@@ -168,12 +169,12 @@ interface ScrapedProductData {
   stock_quantity?: number | null; // Stock quantity for temp_competitors_scraped_data
   stock_status?: string | null; // Stock status for temp_competitors_scraped_data
   availability_date?: Date | null; // Availability date for temp_competitors_scraped_data
-  raw_stock_data?: Record<string, any> | null; // Raw stock data for debugging
+  raw_stock_data?: Record<string, unknown> | null; // Raw stock data for debugging
   stock_data?: StockData | null; // New structured stock data to match worker expectations
   raw_data?: Record<string, string | number | boolean | null> | null; // Custom fields data - specifications from attributes table
 }
 
-function extractLjusbutikAttributeFields($: any): Record<string, string | number | boolean | null> {
+function extractLjusbutikAttributeFields($: ReturnType<typeof cheerio.load>): Record<string, string | number | boolean | null> {
   const customFields: Record<string, string | number | boolean | null> = {};
 
   try {
@@ -186,7 +187,7 @@ function extractLjusbutikAttributeFields($: any): Record<string, string | number
 
     const rows = attributeTable.find('tr');
 
-    rows.each((_index: number, row: any) => {
+    rows.each((_index, row) => {
       const $row = $(row);
       const cells = $row.find('td');
 
@@ -212,7 +213,7 @@ function extractLjusbutikAttributeFields($: any): Record<string, string | number
         }
 
         // Clean up the key - remove colons, convert to snake_case
-        let key = title
+        const key = title
           .replace(/[:\s]+$/, '') // Remove trailing colons and spaces
           .toLowerCase()
           .replace(/[^a-z0-9åäöÅÄÖ]+/g, '_') // Replace non-alphanumeric with underscores (including Swedish chars)
@@ -257,7 +258,7 @@ function extractLjusbutikAttributeFields($: any): Record<string, string | number
   return customFields;
 }
 
-function extractStockData($: any, url: string): StockData | null {
+function extractStockData($: ReturnType<typeof cheerio.load>, url: string): StockData | null {
   const stockData: StockData = {
     quantity: null,
     status: null,
@@ -269,7 +270,7 @@ function extractStockData($: any, url: string): StockData | null {
 
   try {
     // Initialize raw data object to store all stock-related information
-    const rawStockInfo: Record<string, any> = {};
+    const rawStockInfo: Record<string, unknown> = {};
 
     // --- Extract stock status from Ljusbutik's stock display ---
     // Look for stock information in .stockInfo > .stock elements
@@ -315,7 +316,7 @@ function extractStockData($: any, url: string): StockData | null {
     // Collect all stock-related text for analysis
     rawStockInfo.all_stock_text = {
       stockInfo_div: $('.stockInfo').text().trim(),
-      stock_elements: $('.stock, .inventory, .availability').map((_: number, el: any) => $(el).text().trim()).get(),
+      stock_elements: $('.stock, .inventory, .availability').map((_, el) => $(el).text().trim()).get(),
       delivery_info: $('.delivery-info, .shipping-info').text().trim()
     };
 
@@ -463,7 +464,7 @@ function discoveryQueue(links: string[], plan: Catalog, index: ReturnType<typeof
 
 // Select exactly one offer from the main product. The site's variant controls
 // are navigational and do not establish another variant's price or identifiers.
-function parseOffer(html: string, url: string): ScrapedProductData | null {
+function parseOffer(html: string, url: string, onVariantGroup?: () => void): ScrapedProductData | null {
   const dom = cheerio.load(html);
   const block = dom('[itemtype$="/Product"]');
   if (block.length !== 1) throw new Error('Missing or ambiguous Product block');
@@ -474,11 +475,12 @@ function parseOffer(html: string, url: string): ScrapedProductData | null {
   const offer = $('.priceWrap > [itemprop="offers"]');
   const price = offer.find('[itemprop="price"]');
   const value = price.attr('content')?.trim() || '';
-  const currency = offer.find('[itemprop="priceCurrency"]').attr('content');
-  const canonical = offer.find('[itemprop="url"]').attr('content');
+  const currency = offer.find('[itemprop="priceCurrency"]');
+  const canonical = offer.find('[itemprop="url"]');
   if (offer.length !== 1 || price.length !== 1 || !/^\d+(?:\.\d{1,2})?$/.test(value) ||
-      !Number.isFinite(Number(value)) || Number(value) <= 0 || currency !== 'SEK' ||
-      (canonical && canonical !== url) || /\bfrån\b/i.test(offer.text())) {
+      !Number.isFinite(Number(value)) || Number(value) <= 0 ||
+      currency.length !== 1 || currency.attr('content') !== 'SEK' ||
+      canonical.length > 1 || (canonical.length === 1 && canonical.attr('content') !== url)) {
     throw new Error('Missing or ambiguous price, currency or variant URL');
   }
   function attribute(label: string): string | null {
@@ -492,13 +494,31 @@ function parseOffer(html: string, url: string): ScrapedProductData | null {
     if (values.size > 1) throw new Error('Conflicting ' + label);
     return [...values][0] || null;
   }
+  const sku = attribute('Leverantörens artikelnummer');
   const ean = attribute('EAN-kod')?.replace(/\s/g, '') || null;
+  const brand = attribute('Varumärke');
+  if (/\bfrån\b/i.test(offer.text())) {
+    // A real group page is a checked URL, never a price observation. Only
+    // accept the explicit unselected state, not an arbitrary parsing failure.
+    const options = $('select.matrixtype');
+    const selected = options.find('option[selected]');
+    const choices = options.find('option[value]').toArray()
+      .map(node => $(node).attr('value')?.trim()).filter(v => v && v !== '0');
+    if (!ean && !sku && brand && canonical.length === 1 && /^från\s+\d/i.test(price.text().trim()) &&
+        options.length === 1 && selected.length === 1 && selected.attr('value') === '0' &&
+        /^Välj\s/i.test(selected.text().trim()) && new Set(choices).size >= 2 &&
+        /Välj\s+variant\s+för\s+att\s+se\s+lagerstatus/i.test($('.stockInfo').text())) {
+      onVariantGroup?.();
+      return null;
+    }
+    throw new Error('Unconfirmed starting price or variant selection');
+  }
   if (ean && !/^\d{8,13}$/.test(ean)) return null;
   const image = $('img[itemprop="image"], .product-image img').first().attr('src');
   const stock = extractStockData($, url);
   return {
     name, competitor_price: Number(value), currency_code: 'SEK', competitor_url: url,
-    sku: attribute('Leverantörens artikelnummer'), ean, brand: attribute('Varumärke'),
+    sku, ean, brand,
     image_url: image ? new URL(image, BASE).href : null,
     is_available: !/slut i lager|ej i lager|tillfälligt slut/i.test(stock?.status || ''),
     stock_quantity: stock?.quantity, stock_status: stock?.status, stock_data: stock,
@@ -625,7 +645,7 @@ async function scrape(context: ScriptContext, input?: (url: string) => Promise<s
   const summary = {
     status: 'running', target, knownTotal: oldest.length, knownPlanned: known.length, knownMatched: 0,
     sitemap: state.sitemapSize || 0, discoveryPlanned: 0, discoveryMatched: 0, discoveryAttempted: 0,
-    checked: 0, failed: 0, planned: known.length, prices: 0, cardHints: 0, hintVisits: 0,
+    checked: 0, failed: 0, planned: known.length, prices: 0, variantGroups: 0, cardHints: 0, hintVisits: 0,
     pressure: 0, brand: '', retries: 0
   };
   let slowUntil = state.slowUntil || 0, blocked = 0;
@@ -677,7 +697,10 @@ async function scrape(context: ScriptContext, input?: (url: string) => Promise<s
     if (!priority) summary.discoveryAttempted++;
     try {
       const html = await read(url);
-      const row = parseOffer(html, url);
+      const row = parseOffer(html, url, () => {
+        summary.variantGroups++;
+        logProgress('Checked variant group without a price at ' + url, 2);
+      });
       const id = row && productPassesFilters(row, context) ? index.match(row) : null;
       if (id && row && !emitted.has(id)) {
         emit(row);
@@ -698,8 +721,9 @@ async function scrape(context: ScriptContext, input?: (url: string) => Promise<s
     } catch (error) {
       summary.failed++;
       const detail = error instanceof Error ? error.message : String(error);
-      if (error instanceof StopRun || ++consecutiveErrors >= 3) throw new StopRun(detail);
-      logProgress('Page failed: ' + detail);
+      const failure = detail.includes(url) ? detail : detail + ' at ' + url;
+      logProgress('Page failed: ' + failure);
+      if (error instanceof StopRun || ++consecutiveErrors >= 3) throw new StopRun(failure);
     }
     logProgress('Processed ' + (summary.checked + summary.failed) + '/' + summary.planned + ' products', 2);
   }

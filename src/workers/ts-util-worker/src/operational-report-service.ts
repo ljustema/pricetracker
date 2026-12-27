@@ -13,6 +13,8 @@ interface Issue {
   category: string;
   name: string;
   detail: string;
+  // Display only. The issues_only delivery signature is based on detail.
+  dailyNotes?: string[];
 }
 
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -22,6 +24,37 @@ const DAILY_REPORT_UTC_HOUR = 6;
 const REJECTION_WARNING_THRESHOLD = 25;
 const EAN_CONFLICT = 'conflicting_ean_for_sku_brand';
 const ELSTORE_EAN_WARNING_RATE = 0.02;
+
+type ReportRun = { status: string; created_at: string; completed_at?: string | null };
+
+function failureStatus(failed: ReportRun, runs: ReportRun[]): string {
+  const started = Date.parse(failed.created_at);
+  const ended = Date.parse(failed.completed_at || failed.created_at);
+  let recovered: ReportRun | undefined;
+  let latestFailure = started;
+  for (const run of runs) {
+    const created = Date.parse(run.created_at);
+    if (!(created > started)) continue;
+    if (run.status === 'failed') latestFailure = Math.max(latestFailure, created);
+    if (run.status === 'completed' && Date.parse(run.completed_at || run.created_at) > ended &&
+        (!recovered || created > Date.parse(recovered.created_at))) recovered = run;
+  }
+  if (!recovered) return 'Unresolved. No later successful run was recorded.';
+  const completed = recovered.completed_at
+    ? ' at ' + new Date(recovered.completed_at).toISOString().slice(0, 16).replace('T', ' ') + ' UTC' : '';
+  const note = `A later run completed${completed}.`;
+  return latestFailure > Date.parse(recovered.created_at)
+    ? note + ' A newer failure remains unresolved.'
+    : 'Recovered. ' + note;
+}
+
+const rejectionReasons = new Map([
+  ['conflicting_competitor_ean_sku', 'The EAN and SKU identified different products.'],
+  ['held_competitor_identity', 'The price stayed on hold because the product match could not be verified.'],
+  ['missing_brand', 'The SKU had no brand and no usable EAN.'],
+  ['missing_competitor_brand', 'No product matched and no brand was available to create one.'],
+  [EAN_CONFLICT, 'The EAN differed from the one already recorded for this SKU and brand.'],
+]);
 
 function isElstore(url: string): boolean {
   try {
@@ -57,7 +90,7 @@ export class OperationalReportService {
 
   private async processUser(settings: ReportSettings): Promise<void> {
     if (!settings.operational_report_email) return;
-    const summary = await this.buildSummary(settings.user_id);
+    const summary = await this.buildSummary(settings.user_id, settings.operational_report_mode === 'daily');
     const now = new Date();
     const reportDate = now.toISOString().slice(0, 10);
 
@@ -73,25 +106,37 @@ export class OperationalReportService {
   }
 
   // Use one query for count and sample so they always describe the same rows.
-  private async rejections(scraperId: string, since: string, group: 'all' | 'ean' | 'other') {
+  private async rejections(scraperId: string, since: string, group: 'all' | 'ean' | 'other', daily = false) {
     let query = this.supabase.from('scraper_run_rejections')
       .select('reason, sample_name', { count: 'exact' })
       .eq('scraper_id', scraperId)
       .gte('rejected_at', since);
     if (group === 'ean') query = query.eq('reason', EAN_CONFLICT);
     if (group === 'other') query = query.neq('reason', EAN_CONFLICT);
-    const { count, data, error } = await query.order('rejected_at', { ascending: false }).limit(1);
+    const limit = daily && group === 'other' ? 1000 : 1;
+    const { count, data, error } = await query.order('rejected_at', { ascending: false }).limit(limit);
     if (error) throw new Error(error.message);
-    return { count: count ?? 0, sample: data?.[0] };
+    const reasons = new Map<string, number>();
+    if (daily && count && count >= REJECTION_WARNING_THRESHOLD) {
+      // The EAN group contains one reason by definition. Never extrapolate
+      // from a truncated sample of the other group.
+      if (group === 'ean') reasons.set(EAN_CONFLICT, count);
+      if (group === 'other' && data?.length === count) {
+        for (const row of data) reasons.set(row.reason, (reasons.get(row.reason) || 0) + 1);
+      }
+    }
+    const dailyNotes = [...reasons].sort((a, b) => b[1] - a[1])
+      .map(([reason, n]) => `${n} ${n === 1 ? 'row' : 'rows'}. ${rejectionReasons.get(reason) ?? reason}`);
+    return { count: count ?? 0, sample: data?.[0], dailyNotes };
   }
 
-  private async buildSummary(userId: string) {
+  private async buildSummary(userId: string, daily = true) {
     const since = new Date(Date.now() - DAY_MS).toISOString();
     const [scrapersResult, scraperRunsResult, integrationsResult, integrationRunsResult] = await Promise.all([
       this.supabase.from('scrapers').select('id, name, url, last_run').eq('user_id', userId).eq('is_active', true),
-      this.supabase.from('scraper_runs').select('scraper_id, status, product_count, error_message, created_at, is_test_run').eq('user_id', userId).gte('created_at', since),
+      this.supabase.from('scraper_runs').select('scraper_id, status, product_count, error_message, created_at, completed_at, is_test_run').eq('user_id', userId).gte('created_at', since),
       this.supabase.from('integrations').select('id, name, last_sync_at').eq('user_id', userId).eq('is_active', true),
-      this.supabase.from('integration_runs').select('integration_id, status, error_message, created_at, configuration').eq('user_id', userId).gte('created_at', since),
+      this.supabase.from('integration_runs').select('integration_id, status, error_message, created_at, completed_at, configuration').eq('user_id', userId).gte('created_at', since),
     ]);
     for (const result of [scrapersResult, scraperRunsResult, integrationsResult, integrationRunsResult]) {
       if (result.error) throw new Error(result.error.message);
@@ -113,8 +158,8 @@ export class OperationalReportService {
         if (run.scraper_id === scraper.id) products += run.product_count ?? 0;
       }
       const [other, conflicts] = await Promise.all([
-        this.rejections(scraper.id, since, 'other'),
-        this.rejections(scraper.id, since, 'ean'),
+        this.rejections(scraper.id, since, 'other', daily),
+        this.rejections(scraper.id, since, 'ean', daily),
       ]);
       const groups = [{ scraper, ...other }];
       if (conflicts.count > products * ELSTORE_EAN_WARNING_RATE) groups.push({ scraper, ...conflicts });
@@ -128,7 +173,10 @@ export class OperationalReportService {
     }
     for (const run of scraperRuns) {
       const name = this.lookupName(scrapers, run.scraper_id);
-      if (run.status === 'failed') issues.push({ category: 'Scraper failed', name, detail: run.error_message || 'Unknown error' });
+      if (run.status === 'failed') issues.push({
+        category: 'Scraper failed', name, detail: run.error_message || 'Unknown error',
+        dailyNotes: daily ? [failureStatus(run, scraperRuns.filter(item => item.scraper_id === run.scraper_id))] : undefined,
+      });
       else if (['pending', 'initializing', 'running'].includes(run.status) && now - new Date(run.created_at).getTime() > STUCK_MS) {
         issues.push({ category: 'Scraper job stuck', name, detail: `Status: ${run.status}` });
       }
@@ -141,6 +189,7 @@ export class OperationalReportService {
         issues.push({
           category: 'Scraper rows rejected',
           name: rejectionSummary.scraper.name,
+          dailyNotes: rejectionSummary.dailyNotes,
           detail: `${rejectionSummary.count} scraped rows were rejected in the last 24 hours.${reason}${sampleName}`,
         });
       }
@@ -152,7 +201,10 @@ export class OperationalReportService {
     }
     for (const run of integrationRuns) {
       const name = this.lookupName(integrations, run.integration_id);
-      if (run.status === 'failed') issues.push({ category: 'Integration failed', name, detail: run.error_message || 'Unknown error' });
+      if (run.status === 'failed') issues.push({
+        category: 'Integration failed', name, detail: run.error_message || 'Unknown error',
+        dailyNotes: daily ? [failureStatus(run, integrationRuns.filter(item => item.integration_id === run.integration_id))] : undefined,
+      });
       else if (['pending', 'initializing', 'running', 'processing'].includes(run.status) && now - new Date(run.created_at).getTime() > STUCK_MS) {
         issues.push({ category: 'Integration job stuck', name, detail: `Status: ${run.status}` });
       }
@@ -214,7 +266,11 @@ export class OperationalReportService {
 
   private renderReport(summary: Awaited<ReturnType<OperationalReportService['buildSummary']>>, type: 'daily' | 'issues'): string {
     const issues = summary.issues.length
-      ? `<h2>Warnings</h2><ul>${summary.issues.map(issue => `<li><strong>${this.escape(issue.category)}:</strong> ${this.escape(issue.name)} - ${this.escape(issue.detail)}</li>`).join('')}</ul>`
+      ? `<h2>Warnings</h2><ul>${summary.issues.map(issue => {
+        const notes = type === 'daily' && issue.dailyNotes?.length
+          ? `<ul>${issue.dailyNotes.map(note => `<li>${this.escape(note)}</li>`).join('')}</ul>` : '';
+        return `<li><strong>${this.escape(issue.category)}:</strong> ${this.escape(issue.name)} - ${this.escape(issue.detail)}${notes}</li>`;
+      }).join('')}</ul>`
       : '<p>No scraper or integration issues detected.</p>';
     return `<h1>${type === 'issues' ? 'PriceTracker operations warning' : 'PriceTracker daily operations report'}</h1>
       <p>Summary for the last 24 hours:</p><ul>
