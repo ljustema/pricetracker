@@ -209,7 +209,7 @@ const CONFIG = {
   function getMetadata(): ScriptMetadata {
     const metadata: ScriptMetadata = {
       name: "Bright123 Crawlee Scraper",
-      version: "2.0.0",
+      version: "2.0.1",
       description: "Paced hourly verification of own products with rotating brand listings and supplier reference discovery.",
       target_url: CONFIG.SITE.BASE_URL,
       required_libraries: ["crawlee", "cheerio", "fast-xml-parser", "yargs"],
@@ -1189,10 +1189,13 @@ async function collectBright(plan: BrightPlan) {
             sku: row.sku, ean: row.ean, brand: row.brand});
         }
       }
-      if (report.handled % 5 === 0) logProgress('Processed ' + report.handled + '/' + report.planned + ' details', 2);
+      if (report.handled % 5 === 0 && report.handled < report.planned) {
+        logProgress('Processed ' + report.handled + '/' + report.planned + ' products', 2);
+      }
     }
     if (firstUnreadable) throw new Error('First unreadable product: ' + firstUnreadable);
     if (!checked.size || (available.length && !report.prices)) throw new Error('No verified Bright123 prices or checks');
+    if (report.planned) logProgress('Processed ' + report.handled + '/' + report.planned + ' products', 2);
     state.successes = (state.successes || 0) + 1;
     report.status = 'completed';
   } catch (error) {

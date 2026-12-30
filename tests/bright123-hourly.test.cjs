@@ -13,12 +13,12 @@ const start = Date.UTC(2026, 11, 30, 8);
 const hour = 3600000;
 const day = 24 * hour;
 function sandbox(respond, now = start) {
-  const calls = [], events = [];
+  const calls = [], events = [], logs = [];
   const lib = vm.runInNewContext(code + '\n({indexBright, collectBright, isBrightListing, readBrightListing, brightBudget, listingPrice, pack})', {
     require, Buffer, URL, AbortSignal, exports: {},
     Date: class extends Date { static now() { return now; } },
     setTimeout(fn, ms) { now += ms; fn(); },
-    console: { log: raw => events.push(JSON.parse(raw)), error() {} },
+    console: { log: raw => events.push(JSON.parse(raw)), error(line) { logs.push(line); } },
     async fetch(url, opts) {
       calls.push({url, now});
       assert.equal(opts.redirect, 'manual');
@@ -28,7 +28,7 @@ function sandbox(respond, now = start) {
       return new Response(value);
     },
   });
-  return {lib, calls, events};
+  return {lib, calls, events, logs};
 }
 const {lib} = sandbox();
 const brightCardBase = 'https://www.bright123.se/sv/trademarks/unison';
@@ -305,4 +305,17 @@ test('A damaged page invalidates previous detail evidence and cannot supply an o
     assert.equal(state.report.prices, 0);
     assert.deepEqual(JSON.parse(require('node:zlib').gunzipSync(Buffer.from(state.details, 'base64'))), []);
   }
+});
+
+test('Hourly progress finishes a partial batch even with a missing final URL', async () => {
+  const plan = catalog();
+  plan.known = [link];
+  const map = [[first, 'UN7733290'], ...Array.from({length: 5}, (_, i) => [article(i), 'UN0' + i])];
+  const pass = sandbox(respond(map, url => url === article(4)
+    ? new Response('', {status: 404}) : detail(url, own.sku, own.ean)));
+  await pass.lib.collectBright(plan);
+  assert.deepEqual(pass.logs.filter(l => l.includes('Processed ')), [
+    'PROGRESS: Phase 2: Processed 5/6 products', 'PROGRESS: Phase 2: Processed 6/6 products',
+  ]);
+  assert.equal(pass.events.at(-1).progress.report.prices, 1);
 });
