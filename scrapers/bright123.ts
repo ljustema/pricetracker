@@ -1,7 +1,7 @@
 /**
  * PriceTracker - Bright123 Product Scraper
  *
- * Sequential scraper for bright123.se using a fixed in-memory Crawlee request list.
+ * Sequential scraper for bright123.se with an hourly catalog plan and bounded previews.
  * This scraper discovers product URLs through sitemaps and extracts product data.
  *
  * STOCK TRACKING UPDATE (2025-06-27):
@@ -108,6 +108,7 @@ const CONFIG = {
   // ------- DEPENDENCIES SECTION ------- //
   // ------------------------------------ //
 
+  import { gzipSync, gunzipSync } from 'node:zlib';
   import { RequestList, Configuration } from 'crawlee';
   import { XMLParser, XMLValidator } from 'fast-xml-parser';
   import * as cheerio from 'cheerio';
@@ -127,7 +128,7 @@ const CONFIG = {
     isTestRun?: boolean;
     isValidation?: boolean;
     run_id?: string;
-    brightCatalog?: { known: string[]; seen: string[]; skus: string[] };
+    brightCatalog?: BrightPlan | { known: string[]; seen: string[]; skus: string[] };
   }
 
   interface StockData {
@@ -175,7 +176,8 @@ const CONFIG = {
     batch_size?: number;
     max_concurrency?: number;
     collection_strategy: 'api' | 'scraping';
-    catalog_plan: 'bright123_v1';
+    catalog_plan: 'bright123_v2';
+    adaptive_pacing: true;
   }
 
   // ------------------------------------ //
@@ -207,14 +209,15 @@ const CONFIG = {
   function getMetadata(): ScriptMetadata {
     const metadata: ScriptMetadata = {
       name: "Bright123 Crawlee Scraper",
-      version: "1.3.2",
-      description: "Checks known own products and a rotating discovery sample. Stops on rate limits or an incomplete plan.",
+      version: "2.0.0",
+      description: "Paced hourly verification of own products with rotating brand listings and supplier reference discovery.",
       target_url: CONFIG.SITE.BASE_URL,
       required_libraries: ["crawlee", "cheerio", "fast-xml-parser", "yargs"],
       batch_size: CONFIG.PERFORMANCE.BATCH_SIZE,
       max_concurrency: CONFIG.PERFORMANCE.MAX_CONCURRENCY,
       collection_strategy: "scraping",
-      catalog_plan: "bright123_v1"
+      catalog_plan: "bright123_v2",
+      adaptive_pacing: true
     };
     return metadata;
   }
@@ -248,9 +251,9 @@ const CONFIG = {
 
   // One transport for the sitemap and details. A status such as 429 ends
   // the run before any other URL is requested.
-  function createBrightReader() {
-    const { REQUEST_DELAY, REQUEST_TIMEOUT, RUN_LIMIT_MS } = CONFIG.PERFORMANCE;
-    const deadline = Date.now() + RUN_LIMIT_MS;
+  function createBrightReader(gap = CONFIG.PERFORMANCE.REQUEST_DELAY, budget = CONFIG.PERFORMANCE.RUN_LIMIT_MS) {
+    const { REQUEST_TIMEOUT } = CONFIG.PERFORMANCE;
+    const deadline = Date.now() + budget;
     let nextStart = 0;
     return async (url: string, accept: string): Promise<string> => {
       if (nextStart >= deadline) throw new Error('Bright123 collection time limit reached');
@@ -258,7 +261,7 @@ const CONFIG = {
       if (delay > 0) await new Promise(resolve => setTimeout(resolve, delay));
       const remaining = deadline - Date.now();
       if (remaining <= 0) throw new Error('Bright123 collection time limit reached');
-      nextStart = Date.now() + REQUEST_DELAY;
+      nextStart = Date.now() + gap;
       const response = await fetch(url, {
         signal: AbortSignal.timeout(Math.min(remaining, REQUEST_TIMEOUT * 1000)),
         redirect: 'manual',
@@ -267,13 +270,14 @@ const CONFIG = {
       const after = response.headers.get('retry-after');
       if (response.status !== 200 || after !== null) {
         await response.body?.cancel().catch(() => undefined);
-        throw new Error('Bright123 HTTP ' + response.status + (after ? ' (Retry-After: ' + after + ')' : ''));
+        throw Object.assign(new Error('Bright123 HTTP ' + response.status + (after ? ' (Retry-After: ' + after + ')' : '')),
+          {status: response.status, retryAfter: after});
       }
       const text = await response.text();
       if (!text.trim() && accept !== 'text/html') throw new Error('Bright123 returned an empty response');
       if (/<title\b[^>]*>[^<]*(?:too many requests|just a moment|access denied|captcha|rate limit|forbidden|åtkomst nekad|för många förfrågningar)/i.test(text) ||
           /<(?:h1|h2)\b[^>]*>\s*(?:access denied|too many requests|captcha|för många förfrågningar|åtkomst nekad)|(?:id|class)=["'](?:cf-challenge|challenge-form|g-recaptcha|h-captcha)["']/i.test(text)) {
-        throw new Error('Bright123 returned an access block page');
+        throw Object.assign(new Error('Bright123 returned an access block page'), {accessBlock: true});
       }
       return text;
     };
@@ -315,7 +319,7 @@ const CONFIG = {
     const { MAX_PAGES, DISCOVERY_PAGES } = CONFIG.PERFORMANCE;
     if (urls.length <= MAX_PAGES && !context.brightCatalog) return urls;
     const catalog = context.brightCatalog;
-    if (!catalog || !Array.isArray(catalog.known) || !Array.isArray(catalog.seen) || !Array.isArray(catalog.skus)) {
+    if (!catalog || !('skus' in catalog) || !Array.isArray(catalog.known) || !Array.isArray(catalog.seen) || !Array.isArray(catalog.skus)) {
       throw new Error('Missing Bright123 catalog plan');
     }
     const known = [...new Set(catalog.known.filter(url => entries.has(url)))];
@@ -571,9 +575,13 @@ const CONFIG = {
         logProgress('Bright123 offer URL mismatch at ' + url, 2);
         return null;
       }
+      const currencies = priceContainer.find('[itemprop="priceCurrency"]');
+      if (currencies.toArray().some((el: any) =>
+        ($(el).attr('content') || $(el).text()).trim().toUpperCase() !== 'SEK')) return null;
       const discounts = priceContainer.find(selectors.DISCOUNT_PRICE);
       const amounts = discounts.length ? discounts : priceContainer.find(selectors.REGULAR_PRICE);
       for (const element of amounts.toArray()) {
+        if (/från/i.test($(element).parent().text())) return null;
         const raw = $(element).attr('content')?.trim() || $(element).text().trim();
         if (!raw) continue;
         const price = parsePrice(raw);
@@ -615,22 +623,24 @@ const CONFIG = {
       // Extract SKU and EAN from attribute table
       const attributeTable = $(CONFIG.PRODUCT_EXTRACTION.SELECTORS.SKU);
       if (attributeTable.length > 0) {
+        let conflict = false;
         const rows = attributeTable.find('tr');
-
         rows.each((_: number, row: any) => {
           const cells = $(row).find('td');
-
           if (cells.length === 2) {
             const title = $(cells[0]).text().trim();
             const value = $(cells[1]).text().trim();
-
+            if (!value) return;
             if (title === 'EAN-kod') {
+              if (productData.ean && productData.ean !== value) conflict = true;
               productData.ean = value;
             } else if (title === 'Leverantörens artikelnummer') {
+              if (productData.sku && productData.sku !== value) conflict = true;
               productData.sku = value;
             }
           }
         });
+        if (conflict) return null;
       }
 
       // Extract custom fields from attributes table (specifications)
@@ -740,6 +750,473 @@ function productPassesFilters(product: ScrapedProductData, context: ScriptContex
     return true;
   }
 
+async function readDetail(read: Reader, url: string, known: boolean,
+                          summary: {retriedProduct: number}, requireCanonical = false, deferred?: Map<string, number>) {
+  // A broken HTTP 200 response may lack both canonical and Open Graph
+  // tags. Only a known URL also present in today's sitemap qualifies
+  // for recovery in that case. The new response must stand on its own.
+  function confirmed($: ReturnType<typeof cheerio.load>, url: string) {
+    const canonical = $('link[rel="canonical"]');
+    return canonical.length === 1 && canonical.attr('href') === url &&
+      $('meta[property="og:type"][content="product"]').length > 0;
+  }
+  const html = await read(url, 'text/html');
+  const $ = cheerio.load(html);
+  let product = requireCanonical && !confirmed($, url) ? null : await extractProductData($, url);
+  if (!product && !summary.retriedProduct) {
+    const identified = confirmed($, url);
+    const canonical = $('link[rel="canonical"]').attr('href');
+    const partial = known && !identified &&
+      (!canonical || canonical === url) &&
+      !$(CONFIG.PRODUCT_EXTRACTION.SELECTORS.NAME).text().trim() &&
+      !$('.articleInfoBuyBox [itemprop="price"]').length;
+    if (identified || partial) {
+      summary.retriedProduct++;
+      logProgress('Bright123 retrying unreadable product at ' + url +
+        (partial ? ' (unconfirmed response, length ' + html.length + ')' : ''), 2);
+      if (partial) await new Promise(resolve => setTimeout(resolve, 15000));
+      const retry = cheerio.load(await read(url, 'text/html'));
+      if (confirmed(retry, url)) {
+        product = await extractProductData(retry, url);
+        if (product && !hasMatchingIdentifiers(product)) product = null;
+      } else {
+        logProgress('Bright123 could not confirm retried page at ' + url, 2);
+      }
+    }
+  }
+  return product;
+}
+
+type BrightCard = {
+  url: string;
+  ref: string;
+  brand: string;
+  name: string;
+  price: number | null;
+  stock: string | null;
+};
+
+function isBrightListing(url: string): boolean {
+  return /^https:\/\/www\.bright123\.se\/sv\/trademarks\/[a-z\d][a-z\d_-]*(?:\?page=[1-9]\d{0,3})?$/.test(url);
+}
+
+function readBrightListing(html: string, url: string): {next?: string; cards: BrightCard[]} {
+  if (!isBrightListing(url)) return {cards: []};
+  const $ = cheerio.load(html);
+  const {origin, pathname, searchParams} = new URL(url);
+  const brandUrl = origin + pathname;
+  const absolute = (href = '') => href.startsWith('/') ? origin + href : href;
+  const clean = (text: string) => text.replace(/\s+/g, ' ').trim();
+  const canonical = $('head link[rel="canonical"]');
+  if (canonical.length && (canonical.length !== 1 ||
+      ![url, brandUrl].includes(absolute(canonical.attr('href'))))) return {cards: []};
+
+  // Other shopWindow widgets on this page show recommendations, not the brand's list.
+  const grid = $('#trademarkWrapper .articlelistviewcontainer[data-impressionlist="Varumärke"] > [id$="_alvTrademark_alvUpd"] > .shopWindow');
+  if (grid.length !== 1) return {cards: []};
+  const links = $('head link[rel="next"]');
+  const expected = brandUrl + '?page=' + (Number(searchParams.get('page') || 1) + 1);
+  const link = links.attr('href');
+  const next = links.length === 1 && isBrightListing(expected) &&
+    (absolute(link) === expected || link === expected.slice(brandUrl.length)) ? expected : undefined;
+
+  function priceOf(info: ReturnType<typeof $>): number | null {
+    const box = info.children('.priceContainer');
+    const current = box.children('span.discount, span.price');
+    const former = box.children('.regularPrice');
+    if (box.length !== 1 || current.length !== 1 || current.children().length ||
+        former.length > 1 || (former.length && !current.hasClass('discount'))) return null;
+    // Do not turn "från 99 kr", a range or a second visible amount into a single price.
+    const extra = box.clone();
+    extra.children('span.discount, span.price, .regularPrice').remove();
+    if (clean(extra.text()) || current.is('[hidden], [aria-hidden="true"], .fromPrice') ||
+        /från/i.test([box.attr('title'), current.attr('title'), current.attr('aria-label')].join(' '))) return null;
+    const raw = clean(current.text());
+    if (!/(?:kr\.?|SEK)$/i.test(raw)) return null;
+    const price = parsePrice(raw);
+    if (former.length) {
+      const was = clean(former.text()).replace(/^\((.*)\)$/, '$1');
+      const reference = /(?:kr\.?|SEK)$/i.test(was) ? parsePrice(was) : null;
+      if (price === null || reference === null || price > reference) return null;
+    }
+    return price;
+  }
+
+  const byUrl = new Map<string, BrightCard>();
+  const byRef = new Map<string, string>();
+  const conflicts = new Set<string>();
+  const rejectedRefs = new Set<string>();
+  grid.children('.grid-unit').children('.grid-unit-inner').children('.item').each((_, node) => {
+    const item = $(node);
+    const info = item.children('.itemInfo');
+    const trademark = info.children('a.trademarktitle');
+    const title = info.children('.title').children('a');
+    if (info.length !== 1 || title.length !== 1 || trademark.length !== 1 ||
+        absolute(trademark.attr('href')) !== brandUrl) return;
+    const productUrl = absolute(title.attr('href'));
+    const ref = title.attr('data-artid')?.trim();
+    const name = clean(title.text());
+    const brand = clean(trademark.text());
+    if (!/^https:\/\/www\.bright123\.se\/sv\/articles\/\d+\.\d+\.\d+\/[A-Za-z0-9_-]+$/.test(productUrl) ||
+        !ref || !name || !brand || title.attr('data-navlist') !== 'true') return;
+    // Thumbnail, title and buy button must identify the same article.
+    if (item.find('a[data-artid], a[data-navlist="true"], a.buyNowBtn').toArray().some(el =>
+      absolute($(el).attr('href')) !== productUrl || $(el).attr('data-artid')?.trim() !== ref)) return;
+
+    const status = info.children('.buyContainer').children('.stock');
+    const stock = status.length === 1 ? clean(status.text()) || null : null;
+    const card = {url: productUrl, ref, brand, name, price: priceOf(info), stock};
+    const prior = byUrl.get(productUrl);
+    if (prior && (prior.ref !== ref || prior.brand !== brand || prior.name !== name ||
+        prior.price !== card.price || prior.stock !== stock)) conflicts.add(productUrl);
+    if (byRef.has(ref) && byRef.get(ref) !== productUrl) rejectedRefs.add(ref);
+    byRef.set(ref, productUrl);
+    byUrl.set(productUrl, card);
+  });
+  const cards = [...byUrl.values()].filter(c => !conflicts.has(c.url) && !rejectedRefs.has(c.ref));
+  return {next, cards};
+}
+
+const HOUR = 3600000;
+const DAY = 24 * HOUR;
+const LEVELS = [50, 100, 200, 300, 400];
+const ARTICLE = /^https:\/\/www\.bright123\.se\/sv\/articles\/\d+\.\d+\.\d+\/[A-Za-z0-9_-]+$/;
+const BRAND_MAP = CONFIG.SITE.BASE_URL + '/sv/sitemap-trademarks.xml';
+const XML = 'application/xml,text/xml';
+const skuKey = (code: string) => code.toUpperCase().replace(/[^A-Z0-9]/g, '');
+const brandKey = (name: string) => skuKey(name.normalize('NFKD'));
+const referenceParts = (ref: string) => /^[A-ZÅÄÖ]{2}/i.test(ref) ? [ref, ref.slice(2)] : [ref];
+
+type Own = {id: string; sku: string | null; ean: string | null; brandId: string};
+type Known = {url: string; productId: string; verifiedAt: string | null; checkedAt: string | null};
+type Detail = {id: string; at: number; ref: string; price: number; sku: string; ean: string; brand: string};
+interface BrightState {
+  version: 1;
+  target?: number;
+  since?: number;
+  successes?: number;
+  usage?: {at: number; count: number}[];
+  mapAt?: number;
+  sitemap?: string;
+  listings?: string[];
+  details?: string;
+  deferred?: {url: string; until: number}[];
+}
+interface BrightPlan {
+  version: 1;
+  urlChecks: boolean;
+  brands: {id: string; name: string; aliases: string[]}[];
+  ownProducts: Own[];
+  known: Known[];
+  seen: {url: string; verifiedAt?: string | null}[];
+  pacing: BrightState;
+  blockedUntil: string | null;
+}
+
+function indexBright(plan: BrightPlan) {
+  const brands = new Map<string, string | null>();
+  const eans = new Map<string, string | null>();
+  const skus = new Map<string, string | null>();
+  const hints = new Set<string>();
+  const byId = new Map(plan.ownProducts.map(p => [p.id, p]));
+  const known = new Map(plan.known.map(k => [k.url, k]));
+  const byProduct = new Map(plan.known.map(k => [k.productId, k.url]));
+  if (known.size !== plan.known.length || plan.known.some(k => !byId.has(k.productId))) {
+    throw new Error('Ambiguous or invalid Bright123 links');
+  }
+  function unique(map: Map<string, string | null>, key: string, id: string) {
+    if (key) map.set(key, map.has(key) && map.get(key) !== id ? null : id);
+  }
+  // Keep the pack marker separate, even though it is irrelevant when ranking URLs.
+  const key = (brand: string, sku: string) => brand + ':' + skuKey(sku) + (sku.trim().endsWith('*') ? '*' : '');
+  for (const b of plan.brands) {
+    for (const name of [b.name, ...b.aliases]) unique(brands, brandKey(name), b.id);
+  }
+  for (const p of plan.ownProducts) {
+    if (p.ean) unique(eans, p.ean.trim(), p.id);
+    if (p.sku && skuKey(p.sku)) {
+      unique(skus, key(p.brandId, p.sku), p.id);
+      hints.add(skuKey(p.sku));
+    }
+  }
+  function match(row: ScrapedProductData) {
+    if (!hasMatchingIdentifiers(row)) return;
+    const brand = brands.get(brandKey(row.brand || ''));
+    const code = brand && row.sku ? skus.get(key(brand, row.sku)) : undefined;
+    const id = row.ean ? eans.get(row.ean) : code;
+    if (!id || (row.brand && brand !== byId.get(id)?.brandId) || (code !== undefined && code !== id)) return;
+    const own = byId.get(id);
+    if (!own || (row.sku && own.sku && row.sku.endsWith('*') !== own.sku.trim().endsWith('*'))) return;
+    const expected = known.get(row.competitor_url);
+    if (expected && id !== expected.productId) return;
+    if (byProduct.has(id) && byProduct.get(id) !== row.competitor_url) return;
+    return own;
+  }
+  function likely(ref: string, brandName?: string) {
+    const brand = brandName && brands.get(brandKey(brandName));
+    return referenceParts(ref).some(s => brandName ? brand && skus.get(key(brand, s)) : hints.has(skuKey(s)));
+  }
+  return {known, match, likely, brands, byId};
+}
+
+// The daily snapshot is for planning only. Never replay a cached observation.
+function pack(value: unknown): string {
+  return gzipSync(JSON.stringify(value), {level: 3}).toString('base64');
+}
+function unpack<T>(data: string): T {
+  return JSON.parse(gunzipSync(Buffer.from(data, 'base64'), {maxOutputLength: 8 * 1024 * 1024}).toString('utf8'));
+}
+
+type Reader = ReturnType<typeof createBrightReader>;
+async function dailyIndex(read: Reader, state: BrightState, index: ReturnType<typeof indexBright>) {
+  const cached = state.mapAt && state.mapAt <= Date.now() && Date.now() - state.mapAt < DAY && state.sitemap;
+  const entries = cached ? new Map(unpack<[string, string][]>(cached)) :
+    readBrightSitemap(await read(CONFIG.COLLECTION_STRATEGY.SCRAPING.URL_DISCOVERY.SITEMAP.INDEX_URL, XML));
+  if (!entries.size || [...entries.keys()].some(url => !ARTICLE.test(url))) throw new Error('Unsafe Bright123 article map');
+  if (!cached) {
+    const xml = await read(BRAND_MAP, XML);
+    if (XMLValidator.validate(xml) !== true) throw new Error('Invalid brand sitemap');
+    const parser = new XMLParser({ignoreAttributes: false, removeNSPrefix: true, processEntities: false});
+    const rows = parser.parse(xml).urlset?.url;
+    const brands = new Set<string>();
+    for (const row of Array.isArray(rows) ? rows : [rows]) {
+      const url = row?.loc;
+      const title = String(row?.['@_title'] || '').replace(/&amp;/g, '&');
+      if (typeof url === 'string' && isBrightListing(url) && !url.includes('?') &&
+          index.brands.get(brandKey(title))) brands.add(url);
+    }
+    if (!brands.size) throw new Error('No matching Bright123 brand listings');
+    // Keep pagination between days, but only for brands in today's sitemap.
+    const queue = (state.listings || []).filter(url => isBrightListing(url) && brands.delete(url.split('?')[0]));
+    state.listings = queue.concat([...brands]);
+    state.sitemap = pack([...entries]);
+    state.mapAt = Date.now();
+  }
+  if (!state.listings?.length || !state.listings.every(isBrightListing)) throw new Error('Invalid brand queue');
+  return entries;
+}
+
+function brightBudget(state: BrightState, now: number) {
+  const target = state.target ?? 100;
+  const since = state.since ?? now;
+  const usage = (state.usage || []).filter(u => u.at > now - DAY);
+  if (!LEVELS.includes(target) || !Number.isFinite(since) ||
+      usage.some(u => !Number.isSafeInteger(u.count) || u.count < 0 || !Number.isFinite(u.at))) {
+    throw new Error('Invalid Bright123 discovery budget');
+  }
+  const advance = now - since >= DAY && (state.successes || 0) >= 18 && target < 400;
+  state.target = advance ? LEVELS[LEVELS.indexOf(target) + 1] : target;
+  state.since = advance ? now : since;
+  if (advance) state.successes = 0;
+  state.usage = usage;
+  const remaining = state.target - usage.reduce((sum, u) => sum + u.count, 0);
+  return Math.max(0, Math.min(Math.ceil(state.target / 20), remaining));
+}
+
+function pauseBright(state: BrightState, error: unknown) {
+  const now = Date.now();
+  const status = (error as {status?: number})?.status;
+  const after = (error as {retryAfter?: string})?.retryAfter;
+  const stop = status === 401 || status === 403 || (error as {accessBlock?: boolean})?.accessBlock;
+  const throttled = stop || status === 429 || after != null;
+  let delay = stop ? DAY : throttled ? 6 * HOUR : HOUR;
+  if (after) {
+    const ms = /^\d+$/.test(after.trim()) ? Number(after) * 1000 : Date.parse(after) - now;
+    if (Number.isFinite(ms)) delay = Math.max(delay, ms);
+  }
+  state.target = throttled ? 50 : LEVELS[Math.max(0, LEVELS.indexOf(state.target!) - 1)];
+  state.since = now;
+  state.successes = 0;
+  return new Date(now + delay).toISOString();
+}
+
+function listingPrice(card: BrightCard, prior: Detail | undefined, index: ReturnType<typeof indexBright>) {
+  const known = index.known.get(card.url);
+  // Only a *current* unambiguous card for a previously confirmed article can
+  // save a detail request. Changes, expired links and new items need details.
+  if (!prior || !known?.verifiedAt || known.productId !== prior.id ||
+      prior.at > Date.now() || prior.at < Date.now() - 7 * DAY ||
+      !card.price || prior.price !== card.price || prior.ref !== card.ref ||
+      card.brand !== prior.brand || !referenceParts(card.ref).includes(prior.sku) ||
+      !card.stock || !/\bi lager\b/i.test(card.stock) || /slut|ej i lager|inte i lager/i.test(card.stock)) return;
+  const own = index.byId.get(known.productId);
+  if (!own || prior.sku !== own.sku || prior.ean !== own.ean) return;
+  const row: ScrapedProductData = {
+    name: card.name, brand: card.brand, sku: prior.sku, ean: null, image_url: null,
+    competitor_url: card.url, competitor_price: card.price, currency_code: 'SEK',
+    stock_status: card.stock, is_available: true, raw_data: {source: 'trademark', article: card.ref},
+  };
+  if (index.match(row)?.id === known.productId) return row;
+}
+
+async function collectBright(plan: BrightPlan) {
+  const now = Date.now();
+  if (plan.version !== 1 || !plan.urlChecks || plan.pacing?.version !== 1 ||
+      !plan.brands.length || !plan.ownProducts.length || !Array.isArray(plan.seen) ||
+      (plan.blockedUntil && !(Date.parse(plan.blockedUntil) <= now))) {
+    throw new Error('Invalid or paused Bright123 catalog');
+  }
+  const state: BrightState = {...plan.pacing};
+  const index = indexBright(plan);
+  const allowance = brightBudget(state, now);
+  const slow = state.target === 50;
+  const transport = createBrightReader(slow ? 12000 : 6000, 40 * 60000);
+  const report = {
+    status: 'running', target: state.target, checked: 0, prices: 0, known: plan.known.length,
+    discovered: 0, absent: 0, likely: 0, listings: 0, cards: 0, listingPrices: 0, changed: 0,
+    knownPlanned: 0, newPlanned: 0, attempted: 0, newPrices: 0, filtered: 0,
+    missing: 0, invalidProduct: 0, retriedProduct: 0, planned: 0, handled: 0,
+  };
+  const deferred = new Map((state.deferred || []).filter(d => d.until > now).map(d => [d.url, d.until]));
+  // A stale link must not pin the oldest-first queue. Only a clear 404/410
+  // without Retry-After can be skipped. All pressure stops the entire pass.
+  const read: Reader = async (url, accept) => {
+    try {
+      return await transport(url, accept);
+    } catch (error) {
+      const http = error as {status?: number; retryAfter?: string | null};
+      if (accept !== 'text/html' || http.retryAfter != null || ![404, 410].includes(http.status || 0)) throw error;
+      report.missing++;
+      logProgress('Bright123 unavailable URL ' + url + ' (HTTP ' + http.status + ')', 2);
+      if (ARTICLE.test(url)) deferred.set(url, Date.now() + DAY);
+      return '';
+    }
+  };
+  const details = new Map<string, Detail>(state.details ? unpack(state.details) : []);
+  for (const [url, d] of details) {
+    if (!index.known.has(url) || d.at < now - 7 * DAY) details.delete(url);
+  }
+  const checked = new Set<string>();
+  const emitted = new Set<string>();
+  let blockedUntil: string | null = null;
+  function emit(row: ScrapedProductData, product: Own) {
+    console.log(JSON.stringify(row));
+    emitted.add(product.id);
+    report.prices++;
+    if (!index.known.has(row.competitor_url)) report.newPrices++;
+  }
+  try {
+    const entries = await dailyIndex(read, state, index);
+    report.discovered = entries.size;
+    const seen = new Map(plan.seen.map(s => [s.url, Date.parse(s.verifiedAt || '')]));
+    const revisit: string[] = [];
+    const likely = new Set<string>(), other: string[] = [];
+    for (const [url, ref] of entries) {
+      if (index.known.has(url) || deferred.has(url)) continue;
+      if (seen.has(url)) {
+        // An unmatched article can enter our assortment in a later import.
+        if (seen.get(url)! < now - 30 * DAY) revisit.push(url);
+        continue;
+      }
+      if (index.likely(ref)) likely.add(url);
+      else other.push(url);
+    }
+    report.likely = likely.size;
+    // The catalog RPC orders by the last visit or verification, oldest first.
+    const available = plan.known.filter(k => entries.has(k.url));
+    report.absent = plan.known.length - available.length;
+    if (plan.known.length && !available.length) throw new Error('No known Bright123 links found in sitemap');
+    const changed: string[] = [], priority: string[] = [];
+    const queue = state.listings!;
+    const pages = Math.min(queue.length, slow ? 1 : Math.max(2, Math.min(10, Math.ceil(available.length / 500))));
+    for (let i = 0; i < pages; i++) {
+      const url = queue[0];
+      const listing = readBrightListing(await read(url, 'text/html'), url);
+      queue.shift();
+      queue.push(listing.next || url.split('?')[0]);
+      report.listings++;
+      report.cards += listing.cards.length;
+      if (!listing.cards.length) logProgress('No unambiguous brand cards at ' + url, 1);
+      for (const card of listing.cards) {
+        if (entries.get(card.url) !== card.ref || checked.has(card.url) || deferred.has(card.url)) continue;
+        const known = index.known.get(card.url);
+        if (!known) {
+          if (likely.has(card.url) && card.price && index.likely(card.ref, card.brand)) priority.push(card.url);
+          continue;
+        }
+        const prior = details.get(card.url);
+        if (prior && card.price && card.price !== prior.price) {
+          changed.push(card.url);
+          continue;
+        }
+        if (Date.parse(known.verifiedAt || '') > now - 12 * HOUR || report.listingPrices >= 160) continue;
+        const row = listingPrice(card, prior, index);
+        if (row && !emitted.has(known.productId)) {
+          emit(row, index.byId.get(known.productId)!);
+          checked.add(card.url);
+          report.listingPrices++;
+        }
+      }
+    }
+    // Reserve capacity for the oldest links even if many prices change at once.
+    // 36 hourly passes leave headroom for scheduling delays and pauses before 72h.
+    const capacity = slow ? 60 : 150;
+    const oldest = available.filter(k => !checked.has(k.url) && !deferred.has(k.url));
+    const urgent = oldest.filter(k => !k.verifiedAt || Date.parse(k.verifiedAt) < now - 48 * HOUR).length;
+    const count = Math.min(capacity, Math.max(Math.ceil(available.length / 36), Math.ceil(urgent / 12)));
+    const refresh = [...new Set([...oldest.slice(0, count).map(k => k.url), ...changed])].slice(0, capacity);
+    revisit.sort((a, b) => seen.get(a)! - seen.get(b)!);
+    const discover = [...new Set([...priority, ...likely, ...other, ...revisit])].slice(0, allowance);
+    const planned = [...refresh, ...discover];
+    report.changed = changed.length;
+    report.knownPlanned = refresh.length;
+    report.newPlanned = discover.length;
+    report.planned = planned.length;
+    logProgress('Bright123 plan: ' + JSON.stringify(report), 1);
+    let firstUnreadable: string | undefined;
+    for (const url of planned) {
+      if (!index.known.has(url)) report.attempted++;
+      details.delete(url);
+      const row = await readDetail(read, url, index.known.has(url), report, true, deferred);
+      report.handled++;
+      if (!row && deferred.has(url)) continue;
+      if (!row) {
+        report.invalidProduct++;
+        firstUnreadable ??= url;
+        deferred.set(url, Date.now() + 6 * HOUR);
+        continue;
+      }
+      checked.add(url);
+      const own = index.match(row);
+      if (!own || emitted.has(own.id)) {
+        report.filtered++;
+        logProgress('No unique own match for ' + url, 2);
+      } else {
+        emit(row, own);
+        if (row.ean && row.sku && row.brand && row.competitor_price && row.ean === own.ean &&
+            row.sku === own.sku && referenceParts(entries.get(url)!).includes(row.sku)) {
+          details.set(url, {id: own.id, at: Date.now(), ref: entries.get(url)!, price: row.competitor_price,
+            sku: row.sku, ean: row.ean, brand: row.brand});
+        }
+      }
+      if (report.handled % 5 === 0) logProgress('Processed ' + report.handled + '/' + report.planned + ' details', 2);
+    }
+    if (firstUnreadable) throw new Error('First unreadable product: ' + firstUnreadable);
+    if (!checked.size || (available.length && !report.prices)) throw new Error('No verified Bright123 prices or checks');
+    state.successes = (state.successes || 0) + 1;
+    report.status = 'completed';
+  } catch (error) {
+    report.status = 'failed';
+    blockedUntil = pauseBright(state, error);
+    throw new Error('Bright123 incomplete: ' + (error instanceof Error ? error.message : String(error)) +
+      '. Paused until ' + blockedUntil);
+  } finally {
+    if (report.attempted) state.usage!.push({at: Date.now(), count: report.attempted});
+    state.deferred = [...deferred].map(([url, until]) => ({url, until}));
+    state.details = pack([...details]);
+    // The worker limits a checkpoint to 1 MiB. Caches are expendable, pacing is not.
+    if (Buffer.byteLength(JSON.stringify(state)) > 980000) delete state.details;
+    if (Buffer.byteLength(JSON.stringify(state)) > 980000) delete state.sitemap;
+    const urls = [...checked];
+    report.checked = urls.length;
+    for (let i = 0; i < urls.length; i += 100) {
+      console.log(JSON.stringify({type: 'bright123_url_checks', urls: urls.slice(i, i + 100)}));
+    }
+    console.log(JSON.stringify({type: 'bright123_checkpoint', progress: {...state, report}, blockedUntil}));
+    logProgress('Collection summary: ' + JSON.stringify(report), 2);
+  }
+}
+
   // ------------------------------------ //
   // ------- MAIN SCRAPE FUNCTION ------- //
   // ------------------------------------ //
@@ -786,6 +1263,12 @@ function productPassesFilters(product: ScrapedProductData, context: ScriptContex
 
     logProgress(`Context: isTestRun=${isTestRun}, isValidation=${isValidation}, filterByActiveBrands=${filterByActiveBrands}`, 1);
 
+    if (!isTestRun && !isValidation && context.brightCatalog && 'version' in context.brightCatalog) {
+      return collectBright(context.brightCatalog);
+    }
+    if (!isTestRun && !isValidation && context.run_id) throw new Error('Missing Bright123 v2 worker context');
+    const previewIndex = context.brightCatalog && 'version' in context.brightCatalog
+      ? indexBright(context.brightCatalog) : undefined;
     const read = createBrightReader();
     const summary = { discovered: 0, planned: 0, handled: 0, accepted: 0, filtered: 0, invalidProduct: 0, retriedProduct: 0 };
     let firstUnreadableUrl: string | undefined;
@@ -797,49 +1280,18 @@ function productPassesFilters(product: ScrapedProductData, context: ScriptContex
       summary.planned = planned.length;
       logProgress('Found ' + urls.size + ' unique URLs, checking ' + planned.length + ' products', 1);
 
-      const known = new Set(context.brightCatalog?.known ?? []);
-      // A broken HTTP 200 response may lack both canonical and Open Graph
-      // tags. Only a known URL also present in today's sitemap qualifies
-      // for recovery in that case. The new response must stand on its own.
-      function confirmed($: ReturnType<typeof cheerio.load>, url: string) {
-        const canonical = $('link[rel="canonical"]');
-        return canonical.length === 1 && canonical.attr('href') === url &&
-          $('meta[property="og:type"][content="product"]').length > 0;
-      }
+      const known = new Set(context.brightCatalog && 'skus' in context.brightCatalog ? context.brightCatalog.known : []);
       // Process the static list in order through the same paced reader.
       const list = await RequestList.open(null, planned.map(url => ({ url, uniqueKey: url })));
       let lastProgress = Date.now();
       for (;;) {
         const request = await list.fetchNextRequest();
         if (!request) break;
-        const html = await read(request.url, 'text/html');
-        const $ = cheerio.load(html);
-        let product = await extractProductData($, request.url);
-        if (!product && !summary.retriedProduct) {
-          const identified = confirmed($, request.url);
-          const canonical = $('link[rel="canonical"]').attr('href');
-          const partial = known.has(request.url) && !identified &&
-            (!canonical || canonical === request.url) &&
-            !$(CONFIG.PRODUCT_EXTRACTION.SELECTORS.NAME).text().trim() &&
-            !$('.articleInfoBuyBox [itemprop="price"]').length;
-          if (identified || partial) {
-            summary.retriedProduct++;
-            logProgress('Bright123 retrying unreadable product at ' + request.url +
-              (partial ? ' (unconfirmed response, length ' + html.length + ')' : ''), 2);
-            if (partial) await new Promise(resolve => setTimeout(resolve, 15000));
-            const retry = cheerio.load(await read(request.url, 'text/html'));
-            if (confirmed(retry, request.url)) {
-              product = await extractProductData(retry, request.url);
-              if (product && !hasMatchingIdentifiers(product)) product = null;
-            } else {
-              logProgress('Bright123 could not confirm retried page at ' + request.url, 2);
-            }
-          }
-        }
+        const product = await readDetail(read, request.url, known.has(request.url), summary);
         if (!product) {
           summary.invalidProduct++;
           firstUnreadableUrl ??= request.url;
-        } else if (productPassesFilters(product, context)) {
+        } else if (previewIndex && CONFIG.FILTERING.ENABLED ? previewIndex.match(product) : productPassesFilters(product, context)) {
           // The worker saves prior observations even if a later request fails.
           console.log(JSON.stringify(product));
           summary.accepted++;

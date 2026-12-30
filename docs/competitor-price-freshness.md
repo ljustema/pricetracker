@@ -196,20 +196,46 @@ read paths with `bash scripts/test-sql.sh`.
 
 ## Bright123 collection
 
-The worker and stored script use `catalog_plan: bright123_v1`. Every run
-reads the entire current sitemap. For article details the worker supplies
-the oldest known own links, previously seen links and active own SKUs
-from the same account. Only sitemap URLs are requested. After refreshing
-known products the collector checks up to 12 rotating, previously unseen
-links, prioritizing plausible supplier references. References never supply
-an identity or price. The ordinary page parser and database matcher must
-confirm them. At most 600 pages are planned, with at least five seconds
-between request starts and a 105-minute deadline. Missing known links
-are counted separately. If none remain, the plan fails for review.
+Version 2 uses the hourly schedule, catalog_plan "bright123_v2" and
+adaptive_pacing true. Install both Bright123 migrations and deploy the
+worker before activating the script and metadata together. Set next_run_time
+explicitly on conversion. Seed usage with recent discovery attempts.
+A completed production run sets the next start one hour after completion.
+The scheduler can add queue time. The cooldown trigger may delay that start.
 
-A successful run covers the planned pages, not the entire Bright123 store.
-Check the discovery count, plan, handled pages, accepted prices and verified
-own rows separately. A 429 stops the run immediately, even during discovery.
-An interrupted run is ineligible for morning matching. The collector does
-not retry blocked requests. Deploy the worker before activating the script
-and catalog metadata together in Supabase.
+Every pass loads current own products, active brands and aliases, known
+links and URL checks. A daily snapshot of the product and brand sitemaps
+supplies allowed URLs. Rotate through brand listings and their next pages.
+A matching supplier reference moves a candidate forward in the queue.
+New matches and price changes require the canonical detail page. Only emit
+rows that resolve uniquely to an own product. The database still applies
+its own identity checks and holds. Revisit unmatched links older than
+30 days after the unseen queue is exhausted.
+
+For a known URL a current in-stock listing can confirm an unchanged offer
+when its exact article reference, SKU, brand, price and product agree with
+a detail check from the last seven days. The current catalog must still
+match its EAN. Never emit a cached price or attach an EAN to a card.
+The collector also reserves detail requests for the oldest links, aiming
+to cover them in 36 passes with extra capacity after 48 hours.
+
+The rolling discovery cap starts at 100 new details per 24 hours. Count
+attempts including failures. Allow up to one twentieth of the cap per pass,
+rounded up. Require 24 hours and at least 18 successful passes per increase
+through 200, 300 and 400. Each request starts at least six seconds after
+the previous start. The recovery tier uses 50 per day and 12 seconds.
+A 429 pauses collection for at least six hours. Access denials pause it
+for at least 24 hours. Honor longer Retry-After delays. Keep the report
+and cooldown even if a run fails. A 404 or 410 without Retry-After defers
+that URL. No blocked page is retried in the same pass.
+
+Inspect bright123_collection_state.progress.report for the page counts,
+filtered rows, new prices and listing confirmations. Compare runId and
+prices with the completed run and inspect competitor_price_observations.
+A successful hourly pass covers its planned portion. The morning export
+requires a successful latest run today with a matching checkpoint and
+verified prices. It may also use successful non-overlapping Bright123
+runs started within the last 72 hours. The shop checks freshness again.
+
+Run node --test tests/bright123-*.test.cjs, npm test in src/workers/ts-worker
+and bash scripts/test-sql.sh for offline coverage.

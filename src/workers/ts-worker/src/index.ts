@@ -3,6 +3,7 @@ import { StringDecoder } from 'string_decoder';
 import { OrderedLines, KeyedTasks } from './ordered-lines';
 import { RunControl, finishClaim } from './run-control';
 import { legacyLjusbutikFailure, loadLjusbutikPlan } from './ljusbutik-catalog';
+import { loadPacedPlan } from './paced-catalog';
 import { debugLog, logToDatabase } from './debug-logger'; // Import our debug logger
 
 // Log that the worker has started
@@ -414,11 +415,14 @@ async function fetchAndProcessJob() {
     const usesLampanCatalog = scraper.script_metadata?.catalog_plan === 'lampan_v1';
     const ljusbutik = scraper.script_metadata?.catalog_plan === 'ljusbutik_v1'
       ? await loadLjusbutikPlan(claimedJob, scraper, supabase) : null;
+    const brightV2 = scraper.script_metadata?.catalog_plan === 'bright123_v2'
+      ? await loadPacedPlan('bright123', claimedJob, scraper, supabase) : null;
+    const paced = ljusbutik ?? brightV2;
     const legacyLjusbutik = !scraper.script_metadata?.catalog_plan && !job.is_test_run && !job.is_validation_run &&
       /^https?:\/\/(?:www\.)?ljusbutik\.se(?:[/?#]|$)/i.test(scraper.url);
     const { fetchAllCatalogRows, loadBrightCatalog } = await import('./catalog-context');
     const brightCatalog = !preview && scraper.script_metadata?.catalog_plan === 'bright123_v1'
-      ? await loadBrightCatalog(supabase, job.scraper_id) : null;
+      ? await loadBrightCatalog(supabase, job.scraper_id) : brightV2?.catalog;
 
     if (usesLampanCatalog) {
         const result = await supabase.rpc('get_competitor_catalog_context', { p_scraper_id: job.scraper_id });
@@ -438,7 +442,7 @@ async function fetchAndProcessJob() {
         logStructured(job.id, 'info', 'SETUP', `Loaded Ljusbutik catalog: ${ownProducts.length} own products, ${brands.length} brands, ${known.length} known URLs`);
     }
 
-    if (scraper.filter_by_active_brands && !usesLampanCatalog && !ljusbutik) {
+    if (scraper.filter_by_active_brands && !usesLampanCatalog && !paced) {
         logStructured(job.id, 'info', 'SETUP', 'Fetching active brands for filtering...');
         const brands = await fetchAllCatalogRows((from, to) => supabase
             .from('brands')
@@ -453,7 +457,7 @@ async function fetchAndProcessJob() {
         }
     }
 
-    if (scraper.scrape_only_own_products && !usesLampanCatalog && !ljusbutik) {
+    if (scraper.scrape_only_own_products && !usesLampanCatalog && !paced) {
         logStructured(job.id, 'info', 'SETUP', 'Fetching own product identifiers for filtering...');
         const products = await fetchAllCatalogRows((from, to) => supabase
             .from('products')
@@ -584,11 +588,9 @@ async function fetchAndProcessJob() {
         // Prepare the context object for the scraper script
         // Ensure this matches the ScriptContext interface expected by the scraper scripts
         const scriptContextForScraper = {
-          activeBrandNames,
-          activeBrandIds, // Though scraper template might not use this directly, good to have if ScriptContext implies it
+          // Bright123 v2 uses the complete catalog directly, including aliases.
+          ...(!brightV2 && { activeBrandNames, activeBrandIds, ownProductEans, ownProductSkuBrands }),
           filterByActiveBrands: scraper.filter_by_active_brands,
-          ownProductEans,
-          ownProductSkuBrands,
           scrapeOnlyOwnProducts: scraper.scrape_only_own_products,
           isTestRun: job.is_test_run ?? false, // Default to false if undefined
           isValidation: job.is_validation_run ?? false, // Assuming a field like is_validation_run on the job, or default
@@ -782,15 +784,20 @@ async function fetchAndProcessJob() {
 
                     try {
                         const product = JSON.parse(line);
-                        if (product?.type === 'lampan_url_checks' || product?.type === 'ljusbutik_url_checks' ||
-                            product?.type === 'ljusbutik_checkpoint') {
+                        const checkpoint = product?.type === 'ljusbutik_checkpoint' || product?.type === 'bright123_checkpoint';
+                        const checks = product?.type === 'ljusbutik_url_checks' || product?.type === 'bright123_url_checks';
+                        if (product?.type === 'lampan_url_checks' || checks || checkpoint) {
                             try {
-                                if (product.type === 'ljusbutik_checkpoint') {
-                                    if (!ljusbutik) throw new Error('Unexpected Ljusbutik checkpoint');
-                                    await ljusbutik.recordCheckpoint(product);
-                                } else if (product.type === 'ljusbutik_url_checks') {
-                                    if (!ljusbutik) throw new Error('Unexpected Ljusbutik URL check event');
-                                    await ljusbutik.recordChecks(product);
+                                if (checkpoint) {
+                                    if (!paced) throw new Error('Unexpected catalog checkpoint');
+                                    if (brightV2 && product.progress?.report?.status === 'completed') {
+                                        await flushProducts();
+                                        if (control.stopped || persistenceError) continue;
+                                    }
+                                    await paced.recordCheckpoint(product, productCount);
+                                } else if (checks) {
+                                    if (!paced) throw new Error('Unexpected catalog URL check event');
+                                    await paced.recordChecks(product);
                                 } else {
                                     await handleCatalogEvent(product, usesLampanCatalog, claimedJob.scraper_id, supabase, preview);
                                 }
@@ -839,8 +846,10 @@ async function fetchAndProcessJob() {
                             }
                         }
                     } catch (_e) {
-                        if (ljusbutik && line.startsWith('{')) {
-                            scriptErrors.push('Invalid Ljusbutik JSON output');
+                        if (paced && line.startsWith('{')) {
+                            scriptErrors.push(`Invalid ${paced.name} JSON output`);
+                            // A broken checkpoint may contain the entire discovery queue.
+                            continue;
                         }
                         // Instead of warning about JSON decode failure, treat it as a log message
                         if (job) {
@@ -953,14 +962,14 @@ async function fetchAndProcessJob() {
                     }
                 } else if (line.startsWith("ERROR:") && job) {
                     const errorLine = line.substring(6).trim();
-                    if (ljusbutik && errorLine) lastExplicitError = errorLine;
+                    if (paced && errorLine) lastExplicitError = errorLine;
                     logStructured(job.id, 'error', 'SCRIPT_LOG', errorLine);
                     scriptErrors.push(errorLine);
                 } else if (line.startsWith("WARNING:") && job) {
                     // Log warnings but don't add to scriptErrors (they shouldn't fail the job)
                     const warningLine = line.substring(8).trim();
                     logStructured(job.id, 'warn', 'SCRIPT_WARNING', warningLine);
-                } else if (ljusbutik && /^at\s/.test(line)) {
+                } else if (paced && /^at\s/.test(line)) {
                     // Keep the stack for diagnostics, without treating each frame as a failure.
                     logStructured(claimedJob.id, 'debug', 'SCRIPT_STACKTRACE', line);
                 } else if (
@@ -993,13 +1002,13 @@ async function fetchAndProcessJob() {
                     } else {
                         // Capture error-like messages that don't have the ERROR: prefix
                         logStructured(job.id, 'error', 'SCRIPT_ERROR', line);
-                        if (!ljusbutik || line.replace(/^\w*Error:\s*/, '') !== lastExplicitError) scriptErrors.push(line);
+                        if (!paced || line.replace(/^\w*Error:\s*/, '') !== lastExplicitError) scriptErrors.push(line);
                     }
                 } else if (line.includes("at ") && (line.includes(".js:") || line.includes(".ts:")) && job) {
                     // This looks like a stack trace line
                     logStructured(job.id, 'debug', 'SCRIPT_STACKTRACE', line);
                     // Add to errors if we've seen an error recently
-                    if (!ljusbutik && scriptErrors.length > 0) {
+                    if (!paced && scriptErrors.length > 0) {
                         scriptErrors.push(line);
                     }
                 } else if (job) {
@@ -1067,13 +1076,13 @@ async function fetchAndProcessJob() {
                 }
 
                 logStructured(job.id, 'info', 'SUBPROCESS_EXEC', `Script finished with exit code: ${code}`);
-                if (!ljusbutik) logToDatabase(job.id, `Process exited with code: ${code}`);
+                if (!paced) logToDatabase(job.id, `Process exited with code: ${code}`);
 
                 // Debug log the exit code
                 debugLog(`Process exited with code: ${code}`);
 
                 // If the process failed, log the stderr output
-                if (code !== 0 && !ljusbutik) {
+                if (code !== 0 && !paced) {
                     // Log the full stderr output for debugging
                     debugLog(`Process exited with non-zero code ${code}. Full stderr output:`);
                     debugLog(stderrData);
@@ -1174,16 +1183,16 @@ async function fetchAndProcessJob() {
                 // Decide after the last price batch, even when the scraper exits
                 // with a coverage error. The explicit message is more useful than
                 // a generic exit code or a count of stderr lines.
-                if (ljusbutik && !ljusbutik.preview && scraper.script_metadata?.adaptive_pacing === true &&
-                    code === 0 && productCount > 0 && !ljusbutik.discoveryComplete) {
-                    scriptErrors.push('Missing Ljusbutik checkpoint or incomplete URL checks');
+                const discoveryComplete = paced?.discoveryComplete(productCount);
+                if (paced?.adaptive && !preview && code === 0 && productCount > 0 && !discoveryComplete) {
+                    scriptErrors.push(`Missing ${paced.name} checkpoint or incomplete URL checks`);
                 }
-                const emptyRun = productCount === 0 && !ljusbutik?.discoveryComplete;
+                const emptyRun = productCount === 0 && !discoveryComplete;
                 if ((code === 0 && (persistenceError || legacyCoverageError || emptyRun)) ||
-                    (ljusbutik && (code !== 0 || scriptErrors.length))) {
+                    (paced && (code !== 0 || scriptErrors.length))) {
                     finalStatus = 'failed';
                     errorMessage = persistenceError || legacyCoverageError || lastExplicitError || scriptErrors[0] || (code !== 0
-                        ? `Ljusbutik script exited unexpectedly (code ${code})` : 'Scraper returned no products with valid prices');
+                        ? `${paced?.name ?? 'Scraper'} script exited unexpectedly (code ${code})` : 'Scraper returned no products with valid prices');
                     errorDetails = JSON.stringify({
                         exitCode: code, primaryError: errorMessage, scriptErrors, productCount, fullStderr: stderrData.trim(),
                     });

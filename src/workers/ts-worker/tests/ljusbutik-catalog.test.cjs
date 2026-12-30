@@ -65,13 +65,13 @@ const adaptiveScraper = { ...scraper, script_metadata: { ...scraper.script_metad
 const checkpoint = (checked = 1, status = 'completed', blockedUntil = null) => ({
   type: 'ljusbutik_checkpoint', progress: { queue: [url], report: { status, checked } }, blockedUntil,
 });
-function stateTable() {
+function stateTable(site = 'ljusbutik') {
   const state = {
     row: { progress: { queue: [url] }, blocked_until: null, updated_at: '2026-01-15T07:36:39.518659+00:00' },
     writes: [],
     rpc: async () => ({ data: catalog }),
     from(table) {
-      assert.equal(table, 'ljusbutik_collection_state');
+      assert.equal(table, site + '_collection_state');
       const filters = {};
       let payload;
       return {
@@ -140,7 +140,7 @@ test('checkpoint writes reject stale versions, validate payloads and retain opaq
 async function runWorker({ stdout = [product], stderr = '', code = 0, preview = false, eventError = null,
   urlOverride = scraper.url, plan = 'ljusbutik_v1', pacing = null, validation = false,
   insertError = () => null, pollWhileRunning = false, afterOutput = () => {}, clock = Date, jobFields = {},
-  stop = null } = {}) {
+  stop = null, rpcCatalog = catalog, scraperFields = {}, log = () => {} } = {}) {
   const file = require.resolve('../dist/index');
   const local = createRequire(file);
   const prices = [], visits = [];
@@ -157,11 +157,11 @@ async function runWorker({ stdout = [product], stderr = '', code = 0, preview = 
         visits.push('lampan');
         return {};
       }
-      if (fn === 'get_competitor_catalog_context') return { data: catalog };
+      if (fn === 'get_competitor_catalog_context') return { data: rpcCatalog };
       throw new Error('Unexpected RPC: ' + fn);
     },
     from(table) {
-      if (table === 'ljusbutik_collection_state') return pacing.from(table);
+      if (table === 'ljusbutik_collection_state' || table === 'bright123_collection_state') return pacing.from(table);
       let selection;
       return {
         select(fields) { selection = fields; return this; }, limit() { return {}; }, eq() { return this; },
@@ -170,7 +170,7 @@ async function runWorker({ stdout = [product], stderr = '', code = 0, preview = 
             return { data: { status: stop === 'before' || (stop === 'during' && spawned) ? 'stopped' : 'running' } };
           }
           return { data: table === 'scrapers'
-          ? { ...scraper, url: urlOverride, script_metadata: { catalog_plan: plan, adaptive_pacing: !!pacing } }
+          ? { ...scraper, ...scraperFields, url: urlOverride, script_metadata: { catalog_plan: plan, adaptive_pacing: !!pacing } }
           : { progress_messages: [] } }; },
         update(values) {
           if (values.completed_at) resolve({ ...values, context, prices, visits, claims });
@@ -194,7 +194,7 @@ async function runWorker({ stdout = [product], stderr = '', code = 0, preview = 
   };
   const mocks = {
     'dotenv/config': {}, '@supabase/supabase-js': { createClient: () => db },
-    './debug-logger': { debugLog() {}, logToDatabase() {} },
+    './debug-logger': { debugLog: log, logToDatabase: log },
     './typescript-compiler': { compileTypeScriptScraper: async () => ({ success: true, outputPath: '/fixture/script.js', tempDir: '/fixture' }), cleanupCompilation() {
       if (stop) setImmediate(() => resolve({ status: 'stopped', spawned, prices, visits }));
     } },
@@ -218,7 +218,9 @@ async function runWorker({ stdout = [product], stderr = '', code = 0, preview = 
           }
           const bytes = Buffer.from(stdout.map(row => typeof row === 'string' ? row : JSON.stringify(row)).join('\n'));
           child.stdout.emit('data', bytes.subarray(0, 17));
-          child.stdout.emit('data', bytes.subarray(17)); // no final newline
+          for (let offset = 17; offset < bytes.length; offset += 65536) {
+            child.stdout.emit('data', bytes.subarray(offset, offset + 65536)); // no final newline
+          }
           afterOutput();
           child.stderr.emit('data', Buffer.from(stderr));
           child.emit('close', code);
@@ -231,7 +233,7 @@ async function runWorker({ stdout = [product], stderr = '', code = 0, preview = 
     exports: {}, __dirname, Buffer, Date: clock, require: name => mocks[name] || local(name),
     process: { cwd: () => '/fixture', env: { NEXT_PUBLIC_SUPABASE_URL: 'mock', SUPABASE_SERVICE_ROLE_KEY: 'mock' },
       on() {}, exit: n => reject(new Error('Worker exited ' + n)) },
-    console: { log() {}, error() {}, warn() {} },
+    console: { log, error: log, warn: log },
     setTimeout(fn, ms) { if (ms < 10000) queueMicrotask(fn); }, clearTimeout() {},
     setInterval(fn, ms) { if (ms === 30000 && !poll) poll = fn; }, clearInterval() {},
   });
@@ -418,4 +420,139 @@ test('stopped jobs skip launch or discard unsaved rows without replacing their t
     assert.equal(run.spawned, stop === 'during');
     assert.equal(run.prices.length, 0);
   }
+});
+
+// Both adaptive scrapers use the worker harness above. Bright123 v1 keeps the
+// smaller scheduling-only payload and does not participate in this protocol.
+const brightUrl = 'https://www.bright123.se/sv/articles/2.67.25580/led-mr8-gu4-10-30v-13w-2700k-dimbar';
+const brightCatalog = { ...catalog, seen: [{ url: brightUrl }], known: [{ url: brightUrl, productId: 'id' }],
+  ownProducts: [{ id: 'id', sku: '4400800', ean: '7340037011673', brandId: 'brand' }], urlChecks: true };
+const brightCheck = (...urls) => ({ type: 'bright123_url_checks', urls });
+const brightFinal = (checked = 1, prices = 1, status = 'completed', blockedUntil = null) => ({
+  type: 'bright123_checkpoint', progress: { version: 1, report: { status, checked, prices } }, blockedUntil,
+});
+function brightState() {
+  const state = stateTable('bright123');
+  state.row.progress = { version: 1, target: 100 };
+  state.rpc = async () => ({ data: brightCatalog });
+  return state;
+}
+const runBright = (options = {}) => runWorker({ plan: 'bright123_v2', urlOverride: 'https://www.bright123.se/',
+  pacing: brightState(), rpcCatalog: brightCatalog, ...options });
+
+test('Bright123 v2 supplies the complete catalog exactly once, v1 still has only scheduling hints', async () => {
+  const pacing = brightState();
+  const initial = pacing.row.progress;
+  const run = await runBright({ pacing, scraperFields: { filter_by_active_brands: true, scrape_only_own_products: true },
+    stdout: [product, brightCheck(brightUrl, brightUrl), brightCheck(brightUrl), brightFinal()] });
+  assert.equal(run.status, 'completed');
+  assert.equal(run.product_count, 1);
+  assert.equal(run.visits.length, 1);
+  assert.deepEqual(run.context.brightCatalog, { ...brightCatalog, pacing: initial, blockedUntil: null });
+  for (const key of ['ljusbutikCatalog', 'activeBrandNames', 'activeBrandIds', 'ownProductEans', 'ownProductSkuBrands']) {
+    assert.ok(!(key in run.context));
+  }
+  assert.equal(run.context.scrapeOnlyOwnProducts, true);
+  assert.equal(pacing.writes.length, 1);
+  assert.deepEqual(structuredClone(pacing.row.progress), { ...brightFinal().progress, runId: job.id });
+  const old = await runBright({ plan: 'bright123_v1', pacing: null });
+  assert.equal(old.status, 'completed');
+  assert.deepEqual(old.context.brightCatalog, { known: [brightUrl], seen: [brightUrl], skus: ['4400800'] });
+});
+
+test('Bright123 success requires a matching final report, persisted checks and the actual saved price count', async () => {
+  const event = brightCheck(brightUrl);
+  const zero = await runBright({ stdout: [event, brightFinal(1, 0)] });
+  assert.equal(zero.status, 'completed');
+  assert.equal(zero.product_count, 0);
+  for (const stdout of [[product], [product, event], [product, brightFinal()], [product, event, brightFinal(2)],
+    [product, event, brightFinal(1, 0)], [event, brightFinal()], [event, brightFinal(0, 0)], [event],
+    [product, event, brightFinal(1, 1, 'running')], [event, brightFinal(1, 0, 'failed')]]) {
+    const bad = await runBright({ stdout });
+    assert.equal(bad.status, 'failed');
+  }
+  for (const failure of [{ eventError: 'check failed' }, { insertError: () => 'insert failed' }]) {
+    const pacing = brightState();
+    const bad = await runBright({ ...failure, pacing, stdout: [product, event, brightFinal()] });
+    assert.equal(bad.status, 'failed');
+    assert.match(bad.error_message, /(check|insert) failed/);
+    assert.equal(pacing.writes.length, 0);
+  }
+});
+
+test('Bright123 previews and validation never write state, price rows or checks', async () => {
+  for (const mode of [{ preview: true }, { validation: true }]) {
+    const pacing = brightState();
+    const result = await runBright({ ...mode, pacing, stdout: [product, brightCheck(brightUrl), brightFinal()] });
+    assert.equal(result.status, 'completed');
+    assert.equal(result.product_count, 1);
+    assert.equal(pacing.writes.length + result.visits.length + result.prices.length, 0);
+  }
+});
+
+test('Bright123 rejects missing opt-in, partial catalogs, invalid events and wrong-site URLs before saving', async () => {
+  const { loadPacedPlan } = require('../dist/paced-catalog');
+  const source = { ...scraper, script_metadata: { catalog_plan: 'bright123_v2', adaptive_pacing: true } };
+  const db = brightState();
+  const load = () => loadPacedPlan('bright123', job, source, db);
+  await assert.rejects(loadPacedPlan('bright123', job, scraper, db), /requires adaptive/);
+  const run = await load();
+  for (const bad of [url, brightUrl + '?opt=1', brightUrl + '#x', brightUrl + '/a',
+    brightUrl.replace('www.', 'www.attacker.'), brightUrl.replace('https:', 'http:')]) {
+    await assert.rejects(run.recordChecks(brightCheck(brightUrl, bad)), /Invalid Bright123/);
+  }
+  await assert.rejects(run.recordChecks(brightCheck(...Array(101).fill(brightUrl))), /Invalid Bright123/);
+  await assert.rejects(run.recordChecks(checks(brightUrl)), /Invalid Bright123/);
+  await assert.rejects(run.recordCheckpoint(checkpoint()), /Unexpected Bright123/);
+  for (const event of [brightFinal(-1), brightFinal(1, 2), brightFinal(1, 0, 'ok'),
+    { ...brightFinal(), progress: { version: 2 } }, { ...brightFinal(), blockedUntil: 'today' }]) {
+    await assert.rejects(run.recordCheckpoint(event, 1), /Invalid Bright123/);
+  }
+  assert.equal(db.writes.length, 0);
+  db.rpc = async () => ({ data: { ...brightCatalog, seen: null } });
+  await assert.rejects(load(), /Bright123 catalog/);
+  db.row.progress.version = 2;
+  await assert.rejects(load(), /invalid state/);
+});
+
+test('Bright123 persists a cooldown on failure, blocks stale checkpoints, and reports one error for a stack', async () => {
+  const { loadPacedPlan } = require('../dist/paced-catalog');
+  const source = { ...scraper, script_metadata: { catalog_plan: 'bright123_v2', adaptive_pacing: true } };
+  const pacing = brightState();
+  const load = () => loadPacedPlan('bright123', job, source, pacing);
+  const stale = await load();
+  const blockedUntil = new Date(Date.now() + 3600000).toISOString();
+  const reason = 'Bright123 incomplete: HTTP 429';
+  const failure = await runBright({ pacing, code: 1, stdout: [
+    product, brightCheck(brightUrl), brightFinal(1, 1, 'running', blockedUntil), brightFinal(1, 1, 'failed', blockedUntil)],
+    stderr: 'ERROR: ' + reason + '\nError: ' + reason + '\n    at process (x.js:12:34)' });
+  assert.equal(failure.status, 'failed');
+  assert.equal(failure.product_count, 1);
+  assert.equal(failure.error_message, reason);
+  assert.deepEqual(JSON.parse(failure.error_details).scriptErrors, [reason]);
+  await assert.rejects(stale.recordCheckpoint(brightFinal(0, 0, 'running')), /no matching row/);
+  await assert.rejects(load(), /paused until/);
+  assert.equal(pacing.row.blocked_until, blockedUntil);
+  assert.ok(pacing.writes.every(x => x.progress.runId === job.id));
+  assert.equal(pacing.writes.length, 2);
+});
+
+test('Bright123 checkpoints can carry a large compressed queue without logging it or trusting a stale run ID', async () => {
+  const { deflateSync } = require('node:zlib');
+  const { randomBytes } = require('node:crypto');
+  const queue = deflateSync(randomBytes(270000)).toString('base64');
+  const pacing = brightState(), event = brightFinal(1, 0);
+  event.progress.queue = queue;
+  event.progress.runId = 'previous';
+  const lines = [];
+  const log = (...args) => lines.push(args.join(' '));
+  const result = await runBright({ pacing, log, stdout: [brightCheck(brightUrl), event] });
+  assert.equal(result.status, 'completed');
+  assert.equal(pacing.row.progress.runId, job.id);
+  assert.equal(pacing.row.progress.queue, queue);
+  const next = await runBright({ pacing, log, preview: true });
+  assert.equal(next.context.brightCatalog.pacing.queue, queue);
+  const bad = await runBright({ pacing, log, stdout: [JSON.stringify(event).slice(0, -4)] });
+  assert.equal(bad.status, 'failed');
+  assert.doesNotMatch(lines.join('\n'), new RegExp(queue.slice(0, 60).replace(/[+]/g, '\\+')));
 });

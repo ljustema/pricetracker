@@ -35,7 +35,11 @@ run_sql_suite tests/sql/google-feed-matched-product.test.sql tests/sql/price-ide
 run_sql_suite tests/sql/scraper-run-lifecycle.test.sql
 run_sql_suite tests/sql/morning.fixture.sql supabase/migrations/20261223122000_price_matching_morning_status.sql tests/sql/morning.test.sql \
   tests/sql/partial-morning.fixture.sql supabase/migrations/20261223130000_partial_morning_export.sql \
-  supabase/migrations/20261223132000_guard_partial_morning_inputs.sql tests/sql/partial-morning.test.sql
+  supabase/migrations/20261223132000_guard_partial_morning_inputs.sql tests/sql/bright123-morning.fixture.sql \
+  supabase/migrations/20261230090000_bright123_collection_state.sql \
+  supabase/migrations/20261230091000_bright123_morning.sql \
+  tests/sql/partial-morning.test.sql tests/sql/bright123-morning.test.sql
+run_sql_suite tests/sql/bright123-collection-state.test.sql
 run_sql_suite tests/sql/earlier-schedule.test.sql
 run_sql_suite tests/sql/verified-insights.test.sql
 run_sql_suite tests/sql/product-insights.test.sql

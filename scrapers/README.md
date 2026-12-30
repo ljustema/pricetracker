@@ -196,3 +196,9 @@ open. Recovery allows another alert if the same issue recurs.
 
 The optional daily summary keeps its 24-hour history. Neither notification
 mode changes product validation, holds, or price matching.
+
+### Bright123 2.0.0
+
+The hourly plan supersedes the December 24 collection settings. Follow the
+[deployment and verification instructions](../docs/competitor-price-freshness.md#bright123-collection)
+for the database migrations, worker, pacing and morning export.

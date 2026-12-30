@@ -35,7 +35,7 @@ BEGIN
   FOREACH start_at IN ARRAY ARRAY['2026-06-22 00:00+00'::timestamptz,'2026-12-22 00:00+00'::timestamptz] LOOP
     TRUNCATE public.brands, public.competitors, public.scrapers, public.scraper_runs, public.products,
       public.competitor_price_observations, public.integration_runs, public.integrations,
-      public.competitor_url_checks, public.ljusbutik_collection_state;
+      public.competitor_url_checks, public.ljusbutik_collection_state, public.bright123_collection_state;
     import_at := start_at + interval '3 hours';
     deadline := start_at + CASE WHEN extract(month FROM start_at) = 6 THEN interval '5 hours' ELSE interval '6 hours' END;
     PERFORM set_config('fixture.instant', (deadline - interval '1 second')::text, true);
