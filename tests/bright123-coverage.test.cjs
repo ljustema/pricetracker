@@ -24,8 +24,9 @@ function run(responses, context = {}) {
   let now = 0;
   const argv = [process.execPath, file, 'scrape', '--context', Buffer.from(JSON.stringify(context)).toString('base64')];
   Configuration.resetGlobalState();
+  const child = {argv, exitCode: 0};
   const done = vm.runInNewContext(compiled, {
-    URL, AbortSignal, Buffer, exports: {}, require, process: { argv },
+    URL, AbortSignal, Buffer, exports: {}, require, process: child,
     Date: class extends Date { static now() { return now; } },
     setTimeout(resolve, ms) { now += ms; resolve(); },
     console: { log: raw => products.push(JSON.parse(raw)), error: line => logs.push(line) },
@@ -38,6 +39,13 @@ function run(responses, context = {}) {
       if (next instanceof Error) throw next;
       now += next.elapsed || 0;
       return typeof next === 'string' ? new Response(next) : new Response(next.body || 'blocked', next);
+    }
+  }).then(() => {
+    if (child.exitCode) {
+      assert.equal(child.exitCode, 1);
+      const failures = logs.filter(l => l.startsWith('ERROR:'));
+      assert.equal(failures.length, 1);
+      throw new Error(failures[0].slice(7));
     }
   }).finally(() => Configuration.resetGlobalState());
   const summary = () => JSON.parse(logs.find(s => s.includes('Collection summary: ')).split('Collection summary: ')[1]);
@@ -82,9 +90,36 @@ test('Bright123 fails incomplete detail runs, even after valid observations', as
   const invalid = run([sitemap(2), product, '<html>Missing price</html>']);
   await assert.rejects(invalid.done, /unreadable products/);
   assert.equal(invalid.summary().invalidProduct, 1);
+  assert.equal(invalid.summary().retriedProduct, 0);
   const none = run([sitemap(1), product.replace('7330566402486', '')]);
   await assert.rejects(none.done, /no valid prices/);
   assert.equal(none.summary().filtered, 1);
+});
+
+test('Bright123 retries one verified product with an unreadable price at the normal pace', async () => {
+  const missingPrice = i => '<link rel="canonical" href="' + url(i) + '">' +
+    '<meta property="og:type" content="product">' + product.replace('1 299,50 kr', '');
+  const valid = missingPrice(0).replace('<span itemprop="price"></span>', '<span itemprop="price">1 299,50 kr</span>');
+  const recovered = run([sitemap(1), missingPrice(0), valid]);
+  await recovered.done;
+  assert.deepEqual(recovered.calls.slice(1), [
+    { url: url(0), time: 5000 }, { url: url(0), time: 10000 }
+  ]);
+  assert.equal(recovered.summary().retriedProduct, 1);
+  assert.equal(recovered.summary().handled, 1);
+  assert.equal(recovered.products.length, 1);
+  assert.ok(recovered.logs.some(line => line.includes('missing price at ' + url(0))));
+
+  const stillInvalid = run([sitemap(3), missingPrice(0), missingPrice(0), missingPrice(1), product]);
+  await assert.rejects(stillInvalid.done, error => error.message.includes('First unreadable product: ' + url(0)));
+  assert.equal(stillInvalid.calls.length, 5);
+  assert.equal(stillInvalid.summary().invalidProduct, 2);
+  assert.equal(stillInvalid.summary().retriedProduct, 1);
+  assert.ok(stillInvalid.logs.some(line => line.includes('missing price at ' + url(1))));
+
+  const blocked = run([sitemap(2), missingPrice(0), { status: 429 }, product]);
+  await assert.rejects(blocked.done, /HTTP 429/);
+  assert.equal(blocked.calls.length, 3);
 });
 
 test('Bright123 checks the full list at a controlled pace, limiting only preview and validation', async () => {
@@ -146,4 +181,39 @@ test('Bright123 caps large refreshes, checks oldest eligible URLs first and stil
   await assert.rejects(result.done,/incomplete: 1\/600 pages.*time limit/);
   assert.equal(result.calls[1].url,url(700));
   assert.equal(result.calls.length,2);
+});
+
+test('Bright123 retries a partial 200 for a known sitemap URL and validates the fresh page', async () => {
+  const ctx = {brightCatalog:{known:[url(0)],seen:[],skus:[]}};
+  const confirmed = '<link rel="canonical" href="' + url(0) + '">' +
+    '<meta property="og:type" content="product">' + product;
+  for (const partial of ['<html><title>Temporary error</title></html>', '  ', '<div>Incomplete']) {
+    const result = run([sitemap(2), partial, confirmed, product], ctx);
+    await result.done;
+    assert.deepEqual(result.calls.slice(1).map(x=>x.url), [url(0), url(0), url(1)]);
+    assert.ok(result.calls[2].time - result.calls[1].time >= 15000);
+    assert.deepEqual(result.products.map(x=>x.competitor_url), [url(0), url(1)]);
+    assert.equal(result.summary().retriedProduct, 1);
+    assert.equal(result.summary().invalidProduct, 0);
+    assert.equal(result.summary().handled, 2);
+    assert.equal(result.logs.filter(x=>x.startsWith('ERROR:')).length, 0);
+  }
+  for (const bad of [product, confirmed.replace(url(0),url(1)), confirmed.replace('7330566402486',''), '<html>Incomplete</html>']) {
+    const result = run([sitemap(2), '<html>Partial</html>', bad, product], ctx);
+    await assert.rejects(result.done,/First unreadable product/);
+    assert.equal(result.calls.length, 4);
+    assert.equal(result.summary().invalidProduct, 1);
+    assert.deepEqual(result.products.map(x=>x.competitor_url), [url(1)]);
+    assert.equal(result.logs.filter(x=>x.includes('Bright123 incomplete')).length, 1);
+  }
+});
+
+test('Bright123 never retries blocks or Retry-After even when HTTP status is 200',async()=>{
+  for (const bad of ['<h1>Access Denied</h1>', '<title>För många förfrågningar</title>',
+      '<form id="challenge-form"></form>', {status:200, headers:{'Retry-After':'60'}}]) {
+    const result=run([sitemap(2), bad, product], {brightCatalog:{known:[url(0)],seen:[],skus:[]}});
+    await assert.rejects(result.done,/block page|Retry-After/);
+    assert.equal(result.calls.length,2);
+    assert.equal(result.summary().retriedProduct,0);
+  }
 });

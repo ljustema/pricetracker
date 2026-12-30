@@ -207,7 +207,7 @@ const CONFIG = {
   function getMetadata(): ScriptMetadata {
     const metadata: ScriptMetadata = {
       name: "Bright123 Crawlee Scraper",
-      version: "1.3.0",
+      version: "1.3.2",
       description: "Checks known own products and a rotating discovery sample. Stops on rate limits or an incomplete plan.",
       target_url: CONFIG.SITE.BASE_URL,
       required_libraries: ["crawlee", "cheerio", "fast-xml-parser", "yargs"],
@@ -247,7 +247,7 @@ const CONFIG = {
   // ------------------------------------ //
 
   // One transport for the sitemap and details. A status such as 429 ends
-  // the run before any other URL is requested. Never retry or rotate sessions.
+  // the run before any other URL is requested.
   function createBrightReader() {
     const { REQUEST_DELAY, REQUEST_TIMEOUT, RUN_LIMIT_MS } = CONFIG.PERFORMANCE;
     const deadline = Date.now() + RUN_LIMIT_MS;
@@ -264,14 +264,15 @@ const CONFIG = {
         redirect: 'manual',
         headers: { Accept: accept, 'User-Agent': 'PriceTracker/1.3' }
       });
-      if (response.status !== 200) {
-        const after = response.headers.get('retry-after');
+      const after = response.headers.get('retry-after');
+      if (response.status !== 200 || after !== null) {
         await response.body?.cancel().catch(() => undefined);
         throw new Error('Bright123 HTTP ' + response.status + (after ? ' (Retry-After: ' + after + ')' : ''));
       }
       const text = await response.text();
-      if (!text.trim()) throw new Error('Bright123 returned an empty response');
-      if (/<title\b[^>]*>[^<]*(?:too many requests|just a moment|access denied|captcha|rate limit|forbidden)/i.test(text)) {
+      if (!text.trim() && accept !== 'text/html') throw new Error('Bright123 returned an empty response');
+      if (/<title\b[^>]*>[^<]*(?:too many requests|just a moment|access denied|captcha|rate limit|forbidden|åtkomst nekad|för många förfrågningar)/i.test(text) ||
+          /<(?:h1|h2)\b[^>]*>\s*(?:access denied|too many requests|captcha|för många förfrågningar|åtkomst nekad)|(?:id|class)=["'](?:cf-challenge|challenge-form|g-recaptcha|h-captcha)["']/i.test(text)) {
         throw new Error('Bright123 returned an access block page');
       }
       return text;
@@ -561,14 +562,27 @@ const CONFIG = {
       // Parse discount and regular price spans separately. Desktop and mobile
       // duplicates must agree. Combining their text could invent a new price.
       const selectors = CONFIG.PRODUCT_EXTRACTION.SELECTORS.PRICE;
-      const priceContainer = $(selectors.CONTAINER);
+      // Accessory cards also use priceContainer. Never use one to fill in
+      // a missing price or override the price on the main product.
+      const box = $('.articleInfoBuyBox');
+      const priceContainer = box.length ? box.children(selectors.CONTAINER) : $(selectors.CONTAINER);
+      const offerUrls = priceContainer.find('[itemprop="offers"] [itemprop="url"][content]');
+      if (offerUrls.toArray().some((el: any) => $(el).attr('content')?.trim() !== url)) {
+        logProgress('Bright123 offer URL mismatch at ' + url, 2);
+        return null;
+      }
       const discounts = priceContainer.find(selectors.DISCOUNT_PRICE);
       const amounts = discounts.length ? discounts : priceContainer.find(selectors.REGULAR_PRICE);
       for (const element of amounts.toArray()) {
         const raw = $(element).attr('content')?.trim() || $(element).text().trim();
         if (!raw) continue;
         const price = parsePrice(raw);
-        if (price === null || (productData.competitor_price !== null && productData.competitor_price !== price)) {
+        if (price === null) {
+          logProgress('Bright123 invalid price at ' + url, 2);
+          return null;
+        }
+        if (productData.competitor_price !== null && productData.competitor_price !== price) {
+          logProgress('Bright123 conflicting prices at ' + url, 2);
           return null;
         }
         productData.competitor_price = price;
@@ -647,6 +661,8 @@ const CONFIG = {
 
       // If no name or price found, extraction failed
       if (!productData.name || productData.competitor_price === null) {
+        const missing = [!productData.name ? 'product name' : '', productData.competitor_price === null ? 'price' : ''];
+        logProgress('Bright123 missing ' + missing.filter(Boolean).join(' and ') + ' at ' + url, 2);
         return null;
       }
 
@@ -771,7 +787,8 @@ function productPassesFilters(product: ScrapedProductData, context: ScriptContex
     logProgress(`Context: isTestRun=${isTestRun}, isValidation=${isValidation}, filterByActiveBrands=${filterByActiveBrands}`, 1);
 
     const read = createBrightReader();
-    const summary = { discovered: 0, planned: 0, handled: 0, accepted: 0, filtered: 0, invalidProduct: 0 };
+    const summary = { discovered: 0, planned: 0, handled: 0, accepted: 0, filtered: 0, invalidProduct: 0, retriedProduct: 0 };
+    let firstUnreadableUrl: string | undefined;
     try {
       const xml = await read(CONFIG.COLLECTION_STRATEGY.SCRAPING.URL_DISCOVERY.SITEMAP.INDEX_URL, 'application/xml,text/xml');
       const urls = readBrightSitemap(xml);
@@ -780,16 +797,48 @@ function productPassesFilters(product: ScrapedProductData, context: ScriptContex
       summary.planned = planned.length;
       logProgress('Found ' + urls.size + ' unique URLs, checking ' + planned.length + ' products', 1);
 
-      // A static list needs no background producers, sessions or retry queue.
+      const known = new Set(context.brightCatalog?.known ?? []);
+      // A broken HTTP 200 response may lack both canonical and Open Graph
+      // tags. Only a known URL also present in today's sitemap qualifies
+      // for recovery in that case. The new response must stand on its own.
+      function confirmed($: ReturnType<typeof cheerio.load>, url: string) {
+        const canonical = $('link[rel="canonical"]');
+        return canonical.length === 1 && canonical.attr('href') === url &&
+          $('meta[property="og:type"][content="product"]').length > 0;
+      }
+      // Process the static list in order through the same paced reader.
       const list = await RequestList.open(null, planned.map(url => ({ url, uniqueKey: url })));
       let lastProgress = Date.now();
       for (;;) {
         const request = await list.fetchNextRequest();
         if (!request) break;
         const html = await read(request.url, 'text/html');
-        const product = await extractProductData(cheerio.load(html), request.url);
+        const $ = cheerio.load(html);
+        let product = await extractProductData($, request.url);
+        if (!product && !summary.retriedProduct) {
+          const identified = confirmed($, request.url);
+          const canonical = $('link[rel="canonical"]').attr('href');
+          const partial = known.has(request.url) && !identified &&
+            (!canonical || canonical === request.url) &&
+            !$(CONFIG.PRODUCT_EXTRACTION.SELECTORS.NAME).text().trim() &&
+            !$('.articleInfoBuyBox [itemprop="price"]').length;
+          if (identified || partial) {
+            summary.retriedProduct++;
+            logProgress('Bright123 retrying unreadable product at ' + request.url +
+              (partial ? ' (unconfirmed response, length ' + html.length + ')' : ''), 2);
+            if (partial) await new Promise(resolve => setTimeout(resolve, 15000));
+            const retry = cheerio.load(await read(request.url, 'text/html'));
+            if (confirmed(retry, request.url)) {
+              product = await extractProductData(retry, request.url);
+              if (product && !hasMatchingIdentifiers(product)) product = null;
+            } else {
+              logProgress('Bright123 could not confirm retried page at ' + request.url, 2);
+            }
+          }
+        }
         if (!product) {
           summary.invalidProduct++;
+          firstUnreadableUrl ??= request.url;
         } else if (productPassesFilters(product, context)) {
           // The worker saves prior observations even if a later request fails.
           console.log(JSON.stringify(product));
@@ -805,7 +854,8 @@ function productPassesFilters(product: ScrapedProductData, context: ScriptContex
         }
       }
       if (summary.handled !== summary.planned || summary.invalidProduct || !summary.accepted) {
-        throw new Error('Unprocessed pages, unreadable products or no valid prices');
+        const unreadable = firstUnreadableUrl ? '. First unreadable product: ' + firstUnreadableUrl : '';
+        throw new Error('Unprocessed pages, unreadable products or no valid prices' + unreadable);
       }
     } catch (error) {
       const reason = error instanceof Error ? error.message : String(error);
@@ -835,48 +885,24 @@ function productPassesFilters(product: ScrapedProductData, context: ScriptContex
     .help()
     .parseSync();
 
-  // Main execution function
+  // The worker treats each stderr line as a separate script error. Report
+  // a failed run once and preserve a non-zero exit status without rethrowing.
   (async () => {
     if (argv._[0] === 'metadata') {
-      try {
-        console.log(JSON.stringify(getMetadata()));
-      } catch (e) {
-        logError('Error generating metadata', e);
-        throw e; // Let the outer catch handle this
-      }
-    } else if (argv._[0] === 'scrape') {
-      if (!argv.context) {
-        throw new Error('Missing --context argument for scrape command');
-      }
-
-      try {
-        let contextData: ScriptContext;
-        const contextString = argv.context as string;
-
-        // First try to decode as Base64 (for TypeScript worker)
-        try {
-          const jsonContext = Buffer.from(contextString, 'base64').toString('utf-8');
-          contextData = JSON.parse(jsonContext) as ScriptContext;
-        } catch (_decodeError) {
-          // If Base64 decoding fails, try parsing directly as JSON (for validation)
-          try {
-            contextData = JSON.parse(contextString) as ScriptContext;
-          } catch (_parseError) {
-            throw new Error(`Failed to parse context: tried Base64 decoding and direct JSON parsing, both failed.`);
-          }
-        }
-
-        await scrape(contextData);
-      } catch (e) {
-        if (e instanceof SyntaxError) {
-          logError('Failed to parse context JSON', e);
-        } else {
-          logError(e instanceof Error ? e.message : 'Unhandled error during scrape execution', e);
-        }
-        throw e; // Let the outer catch handle this
-      }
+      console.log(JSON.stringify(getMetadata()));
+      return;
     }
-  })().catch(e => {
-    logError('Unhandled top-level error', e);
-    throw e; // This will cause the process to exit with a non-zero code
+    const raw = argv.context as string;
+    if (!raw) throw new Error('Missing --context argument for scrape command');
+    let context: ScriptContext;
+    try {
+      const json = raw.trimStart().startsWith('{') ? raw : Buffer.from(raw, 'base64').toString('utf-8');
+      context = JSON.parse(json) as ScriptContext;
+    } catch {
+      throw new Error('Failed to parse Bright123 context JSON');
+    }
+    await scrape(context);
+  })().catch(error => {
+    logError(error instanceof Error ? error.message : String(error));
+    process.exitCode = 1;
   });

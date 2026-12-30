@@ -46,3 +46,20 @@ test('Bright123 skips invalid amounts and never merges multiple prices', async (
   assert.equal(await page(regular('699 kr') + regular('899 kr')), null);
   assert.equal((await page(regular('699 kr') + regular('699 kr'))).competitor_price, 699);
 });
+
+test('Bright123 reads the main backordered offer, never the saving, 30-day low or related prices', async () => {
+  const url = 'https://www.bright123.se/sv/articles/2.67.25580/led-mr8-gu4-10-30v-13w-2700k-dimbar';
+  const discount = '<span class="discountPrice" itemprop="offers">' +
+    '<span itemprop="price" content="135.00">135 kr</span><meta itemprop="url" content="' + url + '">' +
+    '<meta itemprop="availability" content="BackOrder"></span>';
+  const main = offer => '<h1><span itemprop="name">LED MR8 GU4</span></h1>' +
+    '<div class="articleInfoBuyBox"><div class="priceContainer">' + offer +
+    '<span class="priceRegular">Ord.pris: 159 kr</span><span class="priceSaving">Spara 24 kr</span>' +
+    '<span class="priceLowest">Lägsta pris 30 dagar innan prissänkningen: 127 kr</span></div></div>' +
+    '<div class="priceContainer">' + discount.replace('135.00','337.00') + '</div>';
+  const parse = html => ctx.extractProductData(cheerio.load(main(html)),url);
+  assert.equal((await parse(discount)).competitor_price, 135);
+  assert.equal(await parse(''),null);
+  assert.equal(await parse(discount.replace(url,url+'-other')),null);
+  assert.equal((await parse(regular('159 kr'))).competitor_price,159);
+});
